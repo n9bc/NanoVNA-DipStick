@@ -69,6 +69,13 @@ The chip has no room for both. SD card support on Lite means the `sd_list`, `sd_
 |---|---|---|---|---|---|---|
 | ![Menu](doc/dt-lite/menu.png) | ![Antenna Check](doc/dt-lite/antenna-check.png) | ![Tune Mode](doc/dt-lite/tune.png) | ![SWR Chart](doc/dt-lite/swr-chart.png) | ![Cable Check](doc/dt-lite/cable-check.png) | ![Coax Test](doc/dt-lite/coax-test.png) | ![Calibrate](doc/dt-lite/calibrate.png) |
 
+**Stub Tuner** (this branch only): cut a coax stub to a 1/4 or 1/2 wave. Type the
+target frequency, pick the coax, and connect the stub straight to PORT 1 with its
+far end open or shorted. It shows the resonance live and how much to cut, 80% of
+the full cut until the stub is within 2%, and **ON TARGET** within 0.5%. The last
+line says what the finished stub blocks and passes across a feed line. It uses the
+HF ALL and VHF/UHF calibrations.
+
 **Coax Test** (Lite 0.6+ and DT-1.06+): measure a cable with its far
 end open, then shorted, and it works out the cable's impedance (Z0), with no
 length or VF needed. Enter the real length first and it also works out the

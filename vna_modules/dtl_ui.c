@@ -46,7 +46,7 @@ void lcd_set_rotation(uint8_t r);
 #define C_BAD    RGB565(255, 60, 60)
 #define C_KEY    RGB565(40, 40, 40)
 
-enum { LV_MENU, LV_CHECK, LV_BANDS, LV_TUNE, LV_CHART, LV_CABLE, LV_COAX, LV_CAL_SETUP, LV_CAL_STEP, LV_CAL_DONE, LV_ABOUT, LV_HF, LV_SMITH, LV_KEYPAD, LV_SETTINGS };
+enum { LV_MENU, LV_CHECK, LV_BANDS, LV_TUNE, LV_CHART, LV_CABLE, LV_COAX, LV_CAL_SETUP, LV_CAL_STEP, LV_CAL_DONE, LV_ABOUT, LV_HF, LV_SMITH, LV_KEYPAD, LV_SETTINGS, LV_STUB };
 // PC link: USB or the board's serial pins, the stock CONNECTION setting. A unit
 // that had it on SERIAL before DipStick went in answers nothing over USB, and
 // the stock menu that changes it is gone (issue #20), so the menu lists it.
@@ -60,11 +60,11 @@ enum { LV_MENU, LV_CHECK, LV_BANDS, LV_TUNE, LV_CHART, LV_CABLE, LV_COAX, LV_CAL
 #endif
 // One table for both lists: the main menu is the entries up to Settings, and
 // the Settings list is the ones after it (LM_GEN on), as on the H4 (issue #97)
-enum { LM_CHECK, LM_TUNE, LM_CHART, LM_SMITH_E LM_HF, LM_CABLE, LM_COAX, LM_CAL, LM_SET, LM_GEN, LM_ROT, LM_JOG, LM_PWR, LM_ITU, LM_LINK, LM_TOUCH, LM_DFU, LM_ABOUT, LM_COUNT };
+enum { LM_CHECK, LM_TUNE, LM_CHART, LM_SMITH_E LM_HF, LM_CABLE, LM_COAX, LM_STUB, LM_CAL, LM_SET, LM_GEN, LM_ROT, LM_JOG, LM_PWR, LM_ITU, LM_LINK, LM_TOUCH, LM_DFU, LM_ABOUT, LM_COUNT };
 #define LM_MAIN_N  LM_GEN                  // entries on the main menu
 #define LM_SET_N   (LM_COUNT - LM_GEN)     // entries under Settings
 static const char *const l_menu[LM_COUNT] = {
-  "Antenna Check", "Tune Mode", "SWR Chart", LM_SMITH_S "HF Overview", "Cable Check", "Coax Test", "Calibrate", "Settings", "Generator", "Screen", "Jog", "Power on", "ITU region", "PC link", "Touch cal", "Firmware", "About"
+  "Antenna Check", "Tune Mode", "SWR Chart", LM_SMITH_S "HF Overview", "Cable Check", "Coax Test", "Stub Tuner", "Calibrate", "Settings", "Generator", "Screen", "Jog", "Power on", "ITU region", "PC link", "Touch cal", "Firmware", "About"
 };
 
 // ITU region, coded as on the H4: 0 or 1 = Region 2, 2 = Region 1, 3 = Region 3
@@ -118,8 +118,13 @@ static struct {
   dt_cable_t cab;
   // Number pad (issue #68): the TARGET in Antenna Check, or the frequency in Tune Mode
   char kp[L_KP_LEN + 1];
-  uint8_t kp_target;                     // 1: opened from Antenna Check, to type the TARGET
+  uint8_t kp_target;                     // 1: opened from Antenna Check, to type the TARGET; 2: the Stub Tuner's
   const char *kp_err;
+  // Stub Tuner
+  freq_t st_target;                      // 0 = not typed yet
+  float st_f;                            // the resonance, MHz
+  uint8_t st_state;                      // ST_...
+  bool st_half, st_short, st_fine;       // cutting a 1/2 wave; far end shorted; sweeping close in
 } L;
 
 bool dt_ui_active(void) { return L.active; }
@@ -457,20 +462,35 @@ static freq_t l_kp_value(uint32_t unit) {
   }
   return whole * unit + frac;
 }
+// The calibration the Stub Tuner uses at f: HF or VHF/UHF. Higher up, the sweep is too far
+// from 0 Hz to tell an open end from a shorted one.
+#define L_STUB_MAX 475000000
+static int l_stub_slot(freq_t f) { return f && f <= L_STUB_MAX ? dt_cal_slot_for(f, f) : -1; }
+static void l_stub_open(void);
+// The screen under the number pad. The Stub Tuner has none until it has a target.
+static void l_kp_back(void) {
+  if (L.kp_target == 2 && !L.st_target) l_go(LV_MENU, LM_STUB);
+  else l_go(L.kp_target == 2 ? LV_STUB : L.kp_target ? LV_CHECK : LV_TUNE, 0);
+}
 static void l_kp_enter(uint32_t unit) {
-  uint8_t back = L.kp_target ? LV_CHECK : LV_TUNE;
-  if (!L.kp[0]) { l_go(back, 0); return; }       // nothing typed: back unchanged
+  if (!L.kp[0]) { l_kp_back(); return; }         // nothing typed: back unchanged
   freq_t f = l_kp_value(unit);
+  if (L.kp_target == 2) {
+    if (l_stub_slot(f) < 0) { L.kp_err = "No calibration covers that"; L.live = true; return; }
+    L.st_target = f;
+    l_stub_open();
+    return;
+  }
   if (L.kp_target) {                             // the TARGET: anywhere in the sweep on screen
     if (f < frequency0 || f > frequency1) { L.kp_err = "Outside this band's sweep"; L.live = true; return; }
     dt_target_freq = f;
-    l_go(back, 0);
+    l_kp_back();
     return;
   }
   if (f < 10000 || f > FREQUENCY_MAX) { L.kp_err = f < 10000 ? "Too low: 10 kHz or more" : "Too high for this unit"; L.live = true; return; }
   L.tune_f = f;
   while (L.tune_step > 0 && l_tune_steps[L.tune_step] > f / 10) L.tune_step--;   // a step that fits
-  l_go(back, 0);
+  l_kp_back();
   l_tune_apply();
 }
 
@@ -689,6 +709,95 @@ static void l_cx_short(void) {
 static float l_cx_len_m(void) {
   float v = L.cx_len10 / 10.0f;
   return (L_CFG_FLAGS & L_FLAG_METRES) ? v : v / 3.28084f;
+}
+
+//------------------------------------------------------------------------------
+// Stub Tuner: cut a coax stub, open or shorted at the far end, to a 1/4 or 1/2
+// wave at a target frequency. A sweep over the whole calibration finds the stub
+// (its delay and far end, as in Cable Check), then sweeps 10% either side of the
+// resonance follow it while it is trimmed. At resonance the reflection is real:
+// -1 for a 1/4 wave open or a 1/2 wave shorted, +1 for the other two. A straight
+// line through the phase of every point finds it: X itself jumps from one end of
+// its scale to the other at the +1 ones, and near either kind a little noise
+// makes several false sign changes between neighbouring points.
+//------------------------------------------------------------------------------
+enum { ST_FIND, ST_NOCAL, ST_NOSTUB, ST_LOADED, ST_LONG, ST_FAR, ST_OK };
+#define L_STUB_ON_TARGET 0.005f                  // this close counts as done
+#define L_STUB_NEAR      0.02f                   // further off, suggest only part of the cut:
+#define L_STUB_SAFE      0.8f                    // coax can't be put back, and the VF is never exact
+
+static void l_stub_find(void) {                  // start again with the wide sweep
+  int s = l_stub_slot(L.st_target);
+  L.st_fine = false;
+  L.st_state = s < 0 ? ST_NOCAL : ST_FIND;
+  if (s >= 0) {
+    load_properties(s);
+    set_sweep_points(SWEEP_POINTS_MAX);
+    set_sweep_frequency(ST_START, cal_frequency0);
+    set_sweep_frequency(ST_STOP, cal_frequency1);
+  }
+  L.live = true;
+}
+static void l_stub_open(void) {
+  dt_enter();
+  l_stub_find();
+  l_go(LV_STUB, 0);
+}
+static void l_stub_window(void) {                // sweep 10% either side of the resonance
+  float f = L.st_f * 1e6f;
+  freq_t lo = (freq_t)(f * 0.9f), hi = (freq_t)(f * 1.1f);
+  if (lo < cal_frequency0) lo = cal_frequency0;
+  if (hi > cal_frequency1) hi = cal_frequency1;
+  set_sweep_frequency(ST_START, lo);
+  set_sweep_frequency(ST_STOP, hi);
+  L.st_fine = true;
+}
+static bool l_stub_in_cal(float mhz) { return mhz * 1e6f >= cal_frequency0 && mhz * 1e6f <= cal_frequency1; }
+
+static void l_stub_wide(void) {
+  dt_cable_t c;
+  dt_cable_analyze(&c, cal_frequency0, cal_frequency1);
+  if (!(c.flags & DT_CABLE_VALID))  { L.st_state = ST_FIND; return; }
+  if (c.flags & DT_CABLE_LOADED)    { L.st_state = ST_LOADED; return; }
+  if (c.flags & DT_CABLE_ALIAS)     { L.st_state = ST_LONG; return; }
+  if (c.delay < 0.5e-9f)            { L.st_state = ST_NOSTUB; return; }   // a 1/4 wave at 1 GHz: just the bare port
+  L.st_short = (c.flags & DT_CABLE_SHORT) != 0;
+  L.st_f = (L.st_half ? 1e-6f : 0.5e-6f) / c.delay;                        // the delay is there and back
+  if (l_stub_in_cal(L.st_f)) { L.st_state = ST_FIND; l_stub_window(); }
+  else L.st_state = ST_FAR;                      // only this estimate: keep the wide sweep going
+}
+
+// The resonance in the close sweep, in MHz, or 0 if this sweep doesn't show the one we want
+static float l_stub_fit(void) {
+  int n = sweep_points;
+  float sgn = L.st_half == L.st_short ? -1.0f : 1.0f;   // 1/4 open and 1/2 shorted: G = -1
+  float f0 = getFrequency(0) * 1e-6f, sx = 0, sy = 0, sxx = 0, sxy = 0, mag = 0;
+  for (int i = 0; i < n; i++) {
+    float re = measured[0][i][0] * sgn, im = measured[0][i][1] * sgn;
+    float x = getFrequency(i) * 1e-6f - f0, y = vna_atan2f(im, re);
+    sx += x; sy += y; sxx += x * x; sxy += x * y;
+    mag += vna_sqrtf(re * re + im * im);
+  }
+  float den = n * sxx - sx * sx;
+  if (den <= 0 || mag < 0.3f * n) return 0;
+  float slope = (n * sxy - sx * sy) / den;        // rad per MHz
+  if (slope >= 0) return 0;
+  float f = f0 + (sx - sy / slope) / n;
+  // The phase turns by about pi from 0 Hz to a 1/4 wave and 2 pi to a 1/2 wave; near the resonance
+  // 75 ohm coax turns it 1.5 times as fast, or as slow. A 3/4 wave turns it 3 times as far.
+  float turn = -slope * f / (L.st_half ? 2 * VNA_PI : VNA_PI);
+  return turn > 0.5f && turn < 2.0f && l_stub_in_cal(f) && f * 1e6f > frequency0 * 0.98f && f * 1e6f < frequency1 * 1.02f ? f : 0;
+}
+
+static void l_stub_sweep(void) {                 // after every sweep
+  if (L.st_state == ST_NOCAL) return;
+  if (!L.st_fine) { l_stub_wide(); return; }
+  float f = l_stub_fit();
+  if (f <= 0) { l_stub_find(); return; }         // another stub, or cut a long way: look again
+  L.st_f = f;
+  L.st_state = ST_OK;
+  float mid = (frequency0 / 2 + frequency1 / 2) * 1e-6f, off = f / mid;
+  if (off < 0.96f || off > 1.04f) l_stub_window();
 }
 
 //------------------------------------------------------------------------------
@@ -1125,6 +1234,71 @@ static void l_cable_screen(void) {
   l_keys("MENU", "COAX", feet ? "M" : "FT", "MEASURE");
 }
 
+static void l_stub_len(char *b, int n, float m) {
+  if (L_CFG_FLAGS & L_FLAG_METRES) plot_printf(b, n, m < 1 ? "%.1f cm" : "%.2f m", ARG_F(m < 1 ? m * 100 : m));
+  else { float in = m * 39.3701f; plot_printf(b, n, in < 36 ? "%.1f in" : "%.2f ft", ARG_F(in < 36 ? in : in / 12)); }
+}
+
+static void l_stub_screen(void) {
+  static const char *const head[] = {"Finding...", "No calibration", "No stub", "Far end loaded", "Too long"};
+  static const char *const help[] = {
+    "Looking for the stub on PORT 1.", "No calibration covers the target.\nCalibrate HF ALL or VHF/UHF.",
+    "Connect the stub to PORT 1 (CH0).", "The far end must be open or\nshorted, with nothing else on it.",
+    "Too long to measure, or not a stub."
+  };
+  char b[40];
+  const __typeof__(l_coax[0]) *cx = &l_coax[L_CFG_COAX % L_COAX_COUNT];
+  bool ok = L.st_state >= ST_FAR;
+  if (L.mode != L.st_state) l_live = false;       // the layout changes with the state: draw it all
+  L.mode = L.st_state;
+  l_title("STUB TUNER", cx->name);
+  if (!l_live) l_fill(0, L_BAR_H, L_W, L_KEYS_Y - L_BAR_H, C_BG);
+  const char *wave[2] = {"1/4 WAVE", "1/2 WAVE"};
+  float t = L.st_target * 1e-6f, e = L.st_f / t - 1.0f, ae = e < 0 ? -e : e;
+  bool done = L.st_state == ST_OK && ae <= L_STUB_ON_TARGET;
+  if (ok) {
+    plot_printf(b, sizeof b, L.st_f < 100 ? "%.3f" : "%.2f", ARG_F(L.st_f));
+    l_textf(L_W / 2, 26, 1, 5, done ? C_GOOD : C_TEXT, C_BG, L_W - 8, b);
+    l_text(8, 88, 0, 2, C_ACCENT, C_BG, wave[L.st_half]);
+    l_text(L_W - 8, 88, 2, 2, C_TEXT, C_BG, L.st_short ? "SHORTED" : "OPEN");
+  } else {
+    l_text(8, 30, 0, 2, L.st_state == ST_FIND ? C_TEXT : C_WARN, C_BG, head[L.st_state]);
+    l_lines(8, 58, 1, C_MUTED, 12, help[L.st_state]);
+    l_text(8, 88, 0, 2, C_ACCENT, C_BG, wave[L.st_half]);
+  }
+  l_hline(116, C_LINE);
+  plot_printf(b, sizeof b, "%.3f MHz", ARG_F(t));
+  l_row(124, "TARGET (TAP TO TYPE)", b, C_ACCENT);
+  plot_printf(b, sizeof b, "%s  VF %.2f", cx->name, ARG_F(cx->vf));
+  l_row(140, "COAX (jog)", b, C_ACCENT);
+  if (ok) {
+    plot_printf(b, sizeof b, "%s%.3f MHz", e < 0 ? "-" : "+", ARG_F(ae * t));
+    l_row(156, "OFF BY", b, C_TEXT);
+    plot_printf(b, sizeof b, "%.3f MHz", ARG_F(L.st_half ? L.st_f / 2 : L.st_f * 2));
+    l_row(172, L.st_half ? "1/4 WAVE (calc)" : "1/2 WAVE (calc)", b, C_MUTED);
+    l_hline(192, C_LINE);
+    // The length for a frequency is c VF / 4f, twice that for a 1/2 wave
+    float m = 299.792458f * cx->vf / (L.st_half ? 2 : 4) * (1.0f / L.st_f - 1.0f / t);
+    bool part = m > 0 && ae > L_STUB_NEAR;
+    if (done) strcpy(b, "ON TARGET");
+    else {
+      char v[16];
+      l_stub_len(v, sizeof v, m < 0 ? -m : part ? m * L_STUB_SAFE : m);
+      plot_printf(b, sizeof b, m < 0 ? "SHORT BY %s" : "CUT %s", v);
+    }
+    l_textf(8, 204, 0, 3, done ? C_GOOD : m < 0 ? C_BAD : C_ACCENT, C_BG, L_W - 16, b);
+    l_textf(8, 236, 0, 1, C_MUTED, C_BG, L_W - 16, done ? "Within 0.5% of the target." : m < 0 ? "Too short for this target." :
+            part ? "80% of the full cut: then measure again." : "The full cut. Measure again after it.");
+    l_textf(8, 252, 0, 1, C_WARN, C_BG, L_W - 16, L.st_state == ST_FAR ? "Outside the calibration: estimate only." : "");
+    // What the finished stub does across a line: a short there blocks, an open passes.
+    // A 1/4 wave turns its far end over, a 1/2 wave doesn't.
+    bool blocks = L.st_half == L.st_short;
+    plot_printf(b, sizeof b, "%s %.3f, %s %.3f", blocks ? "BLOCKS" : "PASSES", ARG_F(t), blocks ? "PASSES" : "BLOCKS", ARG_F(L.st_half ? t / 2 : t * 2));
+    l_textf(8, 265, 0, 1, C_TEXT, C_BG, L_W - 16, b);
+  }
+  l_keys("MENU", "1/4-1/2", "TARGET", "COAX");
+}
+
 static void l_coax_screen(void) {
   char b[40];
   bool feet = !(L_CFG_FLAGS & L_FLAG_METRES);
@@ -1265,7 +1439,7 @@ static void l_keypad_screen(void) {
   }
   l_textf(L_W - 10, 30, 2, 3, C_TEXT, C_BG, L_W - 20, L.kp);
   l_textf(8, 68, 0, 1, L.kp_err ? C_WARN : C_MUTED, C_BG, L_W - 16, L.kp_err ? L.kp_err : "Type it, then press kHz or MHz.");
-  l_keys("BACK", L.kp_target ? "RESET" : NULL, "kHz", "MHz");    // RESET: the target back to the MODE's frequency
+  l_keys("BACK", L.kp_target == 1 ? "RESET" : NULL, "kHz", "MHz");    // RESET: the target back to the MODE's frequency
 }
 
 static void l_render(void) {
@@ -1284,6 +1458,7 @@ static void l_render(void) {
 #endif
     case LV_CABLE:     l_cable_screen(); break;
     case LV_COAX:      l_coax_screen(); break;
+    case LV_STUB:      l_stub_screen(); break;
     case LV_CAL_STEP:  l_cal_step_screen(); break;
     case LV_CAL_DONE:  l_cal_done_screen(); break;
     case LV_ABOUT:     l_about_screen(); break;
@@ -1310,11 +1485,12 @@ static void l_back(void) {
     case LV_TUNE: l_tune_leave(); l_go(LV_MENU, LM_TUNE); break;
     case LV_HF: if (dt_band >= 0) dt_select_band(dt_band); l_go(LV_MENU, LM_HF); break;
     case LV_CAL_STEP: if (dt_band >= 0) dt_select_band(dt_band); l_go(LV_CAL_SETUP, L.cal_range); break;
-    case LV_KEYPAD: l_go(L.kp_target ? LV_CHECK : LV_TUNE, 0); break;   // (Tune Mode keeps running under its number pad)
+    case LV_KEYPAD: l_kp_back(); break;   // (Tune Mode keeps running under its number pad)
     case LV_COAX:
       if (L.cx_step == 1 || L.cx_step == 2) { L.cx_step--; L.cx_err = 0; L.dirty = true; break; }
       l_go(LV_MENU, LM_COAX); break;
     case LV_SETTINGS: l_go(LV_MENU, LM_SET); break;
+    case LV_STUB: l_save_coax(); l_cx_restore(); l_go(LV_MENU, LM_STUB); break;
     case LV_ABOUT: l_go(LV_SETTINGS, LM_ABOUT - LM_GEN); break;
     case LV_CABLE: l_save_coax(); l_go(LV_MENU, LM_CABLE); break;
     case LV_BANDS: case LV_CHECK: case LV_CHART: case LV_SMITH: case LV_CAL_SETUP: case LV_CAL_DONE:
@@ -1347,6 +1523,7 @@ static void l_select(void) {
         case LM_HF:    l_hf_open(); break;
         case LM_CABLE: L.saved_coax = L_CFG_COAX; L.cab_done = 0; l_go(LV_CABLE, 0); break;
         case LM_COAX:  L.cx_step = 0; L.cx_err = 0; if (!L.cx_lstep) L.cx_lstep = 1; l_go(LV_COAX, 0); break;
+        case LM_STUB:  L.saved_coax = L_CFG_COAX; if (L.st_target) l_stub_open(); else l_kp_open(2); break;   // a target first
         case LM_CAL:   l_go(LV_CAL_SETUP, 0); break;
         case LM_SET:   l_go(LV_SETTINGS, 0); break;
         case LM_GEN:   config._band_mode = (config._band_mode + 1) % 3; si5351_set_band_mode(config._band_mode); config_save(); L.dirty = true; break;
@@ -1393,6 +1570,7 @@ static void l_select(void) {
     case LV_KEYPAD: l_kp_enter(1000000); break;  // jog push: MHz
     case LV_TUNE: L.tune_step = (L.tune_step + 1) % L_TUNE_STEPS; L.live = true; break;
     case LV_CABLE: l_cable_measure(); break;
+    case LV_STUB: l_kp_open(2); break;
     case LV_COAX:                                // jog push: the main key
       if (L.cx_step == 0) { L.cx_step = 1; L.dirty = true; }
       else if (L.cx_step == 1) l_cx_open();
@@ -1415,7 +1593,7 @@ static void l_move(int dir) {
       if (f != L.tune_f) { L.tune_f = f; l_tune_apply(); }
       break;
     }
-    case LV_CABLE: L_CFG_COAX = (L_CFG_COAX + L_COAX_COUNT + dir) % L_COAX_COUNT; L.dirty = true; break;
+    case LV_CABLE: case LV_STUB: L_CFG_COAX = (L_CFG_COAX + L_COAX_COUNT + dir) % L_COAX_COUNT; L.dirty = true; break;
     case LV_COAX:
       if (L.cx_step == 0) {
         int v = L.cx_len10 + dir * l_cx_steps[L.cx_lstep];
@@ -1469,6 +1647,12 @@ static void l_key(int k) {
       if (k == 2) { L_CFG_FLAGS ^= L_FLAG_METRES; config_save(); L.saved_coax = L_CFG_COAX; L.dirty = true; }
       if (k == 3) l_cable_measure();
       break;
+    case LV_STUB:                                   // MENU, 1/4-1/2, TARGET, COAX
+      if (k == 0) l_back();
+      if (k == 1) { L.st_half = !L.st_half; l_stub_find(); L.dirty = true; }
+      if (k == 2) l_kp_open(2);
+      if (k == 3) l_move(1);
+      break;
     case LV_COAX:
       if (L.cx_step == 0) {
         if (k == 0) { l_back(); break; }           // MENU (STEP: tap the STEP row)
@@ -1503,7 +1687,7 @@ static void l_key(int k) {
     case LV_ABOUT: if (k == 0) l_back(); break;
     case LV_KEYPAD:                                 // BACK, RESET (the target only), kHz, MHz
       if (k == 0) l_back();
-      if (k == 1 && L.kp_target) { dt_mode_apply(); l_go(LV_CHECK, 0); }
+      if (k == 1 && L.kp_target == 1) { dt_mode_apply(); l_go(LV_CHECK, 0); }
       if (k == 2) l_kp_enter(1000);
       if (k == 3) l_kp_enter(1000000);
       break;
@@ -1529,6 +1713,7 @@ static void l_touch(int x, int y) {
     return;
   }
   if (L.view == LV_TUNE && y >= 88 && y < 132) { l_kp_open(0); return; }   // tap FREQUENCY: type it
+  if (L.view == LV_STUB && y >= 116 && y < 136) { l_kp_open(2); return; }  // tap TARGET: type it
   if (L.view == LV_CHECK) {
     // TARGET at y=116, MODE just under it (same layout as l_check_screen)
     if (y >= 116 && y < 130) { l_kp_open(1); return; }                     // tap TARGET: type it
@@ -1548,7 +1733,7 @@ static void l_touch(int x, int y) {
 // Keep band and coax selection at one step per press.
 #define L_HOLD_DELAY MS2ST(400)
 static void l_jog_hold(int d) {
-  if (L.view == LV_CHECK || L.view == LV_CABLE) return;
+  if (L.view == LV_CHECK || L.view == LV_CABLE || L.view == LV_STUB) return;
   systime_t t0 = chVTGetSystemTimeX(), last = t0;
   int n = 0;
   if (L.dirty || L.live) l_render();
@@ -1602,6 +1787,9 @@ bool dt_ui_draw(uint16_t redraw) {
     if (L.view == LV_TUNE) {
       dt_tune_read(&L.tune_swr, &L.tune_r, &L.tune_x);
       if (L.tune_swr < 50.0f && (!L.tune_best || L.tune_swr < L.tune_best)) L.tune_best = L.tune_swr;
+      L.live = true;
+    } else if (L.view == LV_STUB) {
+      l_stub_sweep();
       L.live = true;
     } else if (L.view == LV_CHECK || L.view == LV_CHART || L.view == LV_SMITH || (L.view == LV_HF && L.hf_ok)) {
       dt_analyze(&L.res);

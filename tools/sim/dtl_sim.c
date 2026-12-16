@@ -282,11 +282,14 @@ static double complex raw_reading(int part, double f) {
 }
 
 static int glitch;
+static double sim_noise;               // random error on each reading, the same every run
+static double sim_rnd(void) { static uint32_t r = 1; r = r * 1664525u + 1013904223u; return (r >> 8) / 8388608.0 - 1.0; }
 static void sim_sweep(void) {
   for (int i = 0; i < sweep_points; i++) {
     double f = getFrequency(i);
     double complex g = (cal_status & CALSTAT_APPLY) ? part_gamma(attached, f) : raw_reading(attached, f);
     if (glitch && sweep_points > 50 && (i == 23 || i == 117)) g = -g;   // one-point spikes, as at a generator mode change
+    if (sim_noise) g += sim_noise * (sim_rnd() + I * sim_rnd());
     measured[0][i][0] = creal(g); measured[0][i][1] = cimag(g);
   }
 }
@@ -445,6 +448,37 @@ static void text_cost(const char *str, int size) {
   char m[128];
   snprintf(m, sizeof m, "\"%s\" size %d: %ld pixels decoded for %ld (was %ld, %d strips)", str, size, l_decoded, area, old, strips);
   expect(m, l_decoded <= area + 16 * n * strips && (strips < 2 || l_decoded < old));
+}
+
+// Stub Tuner: the simulated stub's real resonance nearest f (MHz), from its reflection
+static double stub_truth(double f, int half) {
+  double s = (half != 0) == (cab_end < 0) ? -1 : 1, best = 0;
+  for (double x = f * 0.5; x < f * 1.6; x += f * 1e-4) {
+    double complex a = s * part_gamma(PART_CABLE, x * 1e6), b = s * part_gamma(PART_CABLE, x * 1.0001e6);
+    if (creal(a) > 0 && cimag(a) >= 0 && cimag(b) < 0 && fabs(x - f) < fabs(best - f)) best = x;
+  }
+  return best;
+}
+static void stub_type(const char *mhz) { while (L.kp[0]) l_kp_press('<'); for (; *mhz; mhz++) l_kp_press(*mhz); keyl("MHz"); }
+// Cut by what the screen says until it says ON TARGET: how far off the stub then really is (1 = never got there)
+static double stub_cut(const char *mhz, int half, double end, double extra, double real_vf) {
+  double t = atof(mhz), vf = l_coax[L_CFG_COAX].vf;
+  if (L.view != LV_STUB) { for (int g = 0; g < 4 && L.view != LV_MENU; g++) long_push(); L.sel = LM_STUB; push(); }
+  if (L.view == LV_STUB) keyl("TARGET");
+  attached = PART_CABLE; cab_end = end; cab_vf = real_vf; cab_len = 299.792458 * real_vf / (half ? 2 : 4) / t * extra;
+  stub_type(mhz);
+  if (L.st_half != half) keyl("1/4-1/2");
+  for (int i = 0; i < 25; i++) {
+    for (int k = 0; k < 4; k++) loop_once();
+    if (L.st_state != ST_OK && L.st_state != ST_FAR) return 1;
+    if (L.st_short != (end < 0)) return 1;
+    double e = L.st_f / t - 1;
+    if (L.st_state == ST_OK && fabs(e) <= L_STUB_ON_TARGET) return fabs(stub_truth(t, half) / t - 1);
+    if (e > 0) return 1;                         // cut too far
+    double cut = 299.792458 * vf / (half ? 2 : 4) * (1 / L.st_f - 1 / t);
+    cab_len -= e < -L_STUB_NEAR ? cut * L_STUB_SAFE : cut;
+  }
+  return 1;
 }
 
 int main(int argc, char **argv) {
@@ -742,7 +776,7 @@ int main(int argc, char **argv) {
   }
   // issue #97: the settings live under Settings, as on the H4
   for (int g = 0; g < 4 && L.view != LV_MENU; g++) long_push();
-  expect("main menu: the screens, Calibrate, then Settings", l_list_len() == LM_MAIN_N && !strcmp(l_menu_label(LM_MAIN_N - 1), "Settings") && LM_MAIN_N <= L_ROWS + 1);
+  expect("main menu: the screens, Calibrate, then Settings", l_list_len() == LM_MAIN_N && !strcmp(l_menu_label(LM_MAIN_N - 1), "Settings") && LM_MAIN_N <= L_ROWS + 2);
   L.sel = LM_SET; push(); expect("Settings opens its own list", L.view == LV_SETTINGS && L.sel == 0 && l_list_len() == LM_SET_N);
   expect("Settings lists Generator to About", !strcmp(l_set_label(0), "Generator") && !strcmp(l_set_label(LM_SET_N - 1), "About"));
   long_push(); expect("long push in Settings: the main menu, on Settings", L.view == LV_MENU && L.sel == LM_SET);
@@ -844,14 +878,11 @@ int main(int argc, char **argv) {
     l_open_band(5); l_go(LV_CHECK, 0); loop_once(); loop_once();   // its SWR graph reaches into that strip
     long_push(); expect("back on the menu", L.view == LV_MENU);
     int ink = 0; for (int y = y0; y < L_KEYS_Y; y++) for (int x = 0; x < L_W; x++) if (fb[y][x][0] | fb[y][x][1] | fb[y][x][2]) ink++;
-#ifdef DT_LITE_SMITH
-    expect("under the list: only MORE BELOW (Settings is the ninth row on the Smith build, issue #118)", ink > 0 && LM_MAIN_N > L_ROWS);
+    int more = 0; for (int y = y0; y < L_KEYS_Y; y++) for (int x = 0; x < L_W / 2; x++) if (fb[y][x][0] | fb[y][x][1] | fb[y][x][2]) more++;
+    expect("under the list: only MORE BELOW, at the right (the last rows are on the next page, issue #118)", ink > 0 && !more && LM_MAIN_N > L_ROWS);
     { L.sel = LM_MAIN_N - 1; L.dirty = true; l_render();
       expect("at the last row the list has scrolled and Settings is on screen", L.top == LM_MAIN_N - L_ROWS && L.sel == LM_SET);
       screen("menu_more_above"); L.sel = 0; L.top = 0; L.dirty = true; l_render(); }
-#else
-    expect("nothing left over from Antenna Check under the list", ink == 0 && LM_MAIN_N <= L_ROWS);
-#endif
     screen("menu_strip_clear");
     L.sel = 0; L.top = 0; L.dirty = true; l_render();
     uint8_t fl = L_CFG_FLAGS, bd = L_CFG_BAND;
@@ -998,6 +1029,69 @@ int main(int argc, char **argv) {
     expect("a real short at 12 m is still refused at the open step", L.cx_err == L_CX_SHORTED);
     cab_end = 1; L.cx_step = 0;
     attached = PART_ANTENNA; l_go(LV_MENU, 0);
+  }
+  printf("Stub Tuner\n");
+  {
+    for (int g = 0; g < 4 && L.view != LV_MENU; g++) long_push();
+    attached = PART_CABLE; cab_z0 = 50; cab_k = 0.173; cab_vf = 0.66; cab_end = 1; cab_disp = 1; L_CFG_COAX = 0; L_CFG_FLAGS &= ~L_FLAG_METRES;
+    cab_len = 299.792458 * 0.66 / 4 / 13.842; sim_noise = 0.005;
+    int band = dt_band;
+    L.sel = LM_STUB; push(); expect("asks for the target first", L.view == LV_KEYPAD && L.kp_target == 2); screen("stub_target");
+    expect("no RESET key on this number pad", !sim_keys[1]);
+    keyl("BACK"); expect("BACK with no target: the menu, on Stub Tuner", L.view == LV_MENU && L.sel == LM_STUB);
+    push(); stub_type("38"); expect("38 MHz: no calibration covers it, and it says so", L.view == LV_KEYPAD && L.kp_err);
+    stub_type("900"); expect("900 MHz is refused", L.view == LV_KEYPAD && L.kp_err);
+    stub_type("14.2"); expect("then the Stub Tuner opens", L.view == LV_STUB);
+    for (int i = 0; i < 4; i++) loop_once();
+    double tr = stub_truth(13.8, 0);
+    printf("    read %.3f MHz, really %.3f\n", L.st_f, tr);
+    expect("a 1/4 wave open stub reads within 0.1%", L.st_state == ST_OK && !L.st_short && fabs(L.st_f / tr - 1) < 0.001);
+    screen("stub_cut");
+    sim_noise = 0; loop_once(); live_check("Stub Tuner"); sim_noise = 0.005;
+    keyl("1/4-1/2"); for (int i = 0; i < 4; i++) loop_once();
+    expect("1/2 wave of the same stub: about twice that", L.st_half && L.st_state == ST_OK && L.st_f > 1.95 * tr && L.st_f < 2.1 * tr);
+    screen("stub_too_short"); keyl("1/4-1/2");
+    keyl("COAX"); expect("COAX steps the coax", L_CFG_COAX == 1); L_CFG_COAX = 0;
+    cab_len *= 0.975; for (int i = 0; i < 3; i++) loop_once(); screen("stub_on_target_or_near");
+    attached = PART_NOTHING; for (int i = 0; i < 4; i++) loop_once(); expect("nothing connected: No stub", L.st_state == ST_NOSTUB); screen("stub_none");
+    attached = PART_LOAD; for (int i = 0; i < 4; i++) loop_once(); expect("a LOAD: far end loaded", L.st_state == ST_LOADED); screen("stub_loaded");
+    attached = PART_CABLE; for (int i = 0; i < 4; i++) loop_once(); expect("stub back on: found again", L.st_state == ST_OK);
+    cab_end = -1; for (int i = 0; i < 5; i++) loop_once();
+    expect("far end now shorted: seen without pressing anything", L.st_short && L.st_state != ST_OK ? L.st_state == ST_FAR : L.st_short);
+    keyl("MENU"); expect("MENU: the menu, on Stub Tuner, the band's sweep back", L.view == LV_MENU && L.sel == LM_STUB && dt_band == band);
+    push(); expect("opening it again keeps the target", L.view == LV_STUB && L.st_target == 14200000);
+    // The line that says what the stub does must agree with the simulated stub: across a 50 ohm
+    // line, one that reads near 0 ohm at a frequency blocks it and a high one passes it
+    for (int half = 0; half < 2; half++)
+      for (int end = 1; end >= -1; end -= 2) {
+        stub_cut("14.2", half, end, 1.1, 0.66);
+        double other = half ? 7.1e6 : 28.4e6;
+        bool bt = cabs(1 + part_gamma(PART_CABLE, 14.2e6)) < 1, bo = cabs(1 + part_gamma(PART_CABLE, other)) < 1;
+        char m[80]; snprintf(m, sizeof m, "1/%d wave %s: %s 14.2 MHz, as the screen says", half ? 2 : 4, end > 0 ? "open" : "shorted", bt ? "blocks" : "passes");
+        expect(m, bt != bo && bt == (L.st_half == L.st_short));
+        snprintf(m, sizeof m, "stub_does_%d%s", half ? 2 : 4, end > 0 ? "open" : "short"); screen(m);
+      }
+    sim_noise = 0; loop_once(); live_check("Stub Tuner, what it does"); sim_noise = 0.005;
+    static const char *const mhz[] = {"1.9", "3.6", "7.1", "14.2", "21.2", "28.5", "50.1", "146", "223.5", "446"};
+    for (unsigned i = 0; i < sizeof mhz / sizeof *mhz; i++)
+      for (int half = 0; half < 2; half++)
+        for (int end = 1; end >= -1; end -= 2) {
+          double off = stub_cut(mhz[i], half, end, 1.15, 0.66), off2 = stub_cut(mhz[i], half, end, 1.15, 0.70);
+          char m[96]; snprintf(m, sizeof m, "cut to %s MHz, 1/%d wave %s: ends %.2f%% off (coax VF really 0.70: %.2f%%)", mhz[i], half ? 2 : 4, end > 0 ? "open" : "shorted", off * 100, off2 * 100);
+          expect(m, off < 0.007 && off2 < 0.007);
+        }
+    cab_z0 = 75;
+    for (int half = 0; half < 2; half++)
+      for (int end = 1; end >= -1; end -= 2) {
+        double a = stub_cut("14.2", half, end, 1.2, 0.66), b2 = stub_cut("146", half, end, 1.2, 0.66);
+        char m[96]; snprintf(m, sizeof m, "75 ohm coax, 1/%d wave %s: ends %.2f%% off at 14.2 MHz, %.2f%% at 146", half ? 2 : 4, end > 0 ? "open" : "shorted", a * 100, b2 * 100);
+        expect(m, a < 0.007 && b2 < 0.007);
+      }
+    cab_z0 = 50;
+    expect("a stub twice too long", stub_cut("146", 0, 1, 2.0, 0.66) < 0.007);
+    keyl("TARGET"); stub_type("46"); attached = PART_CABLE; cab_end = 1; cab_len = 299.792458 * 0.66 / 4 / 40; if (L.st_half) keyl("1/4-1/2"); for (int i = 0; i < 4; i++) loop_once();
+    expect("a resonance between the calibrations: an estimate, and it says so", L.st_state == ST_FAR && L.st_f > 38 && L.st_f < 42); screen("stub_far");
+    l_key(0); sim_noise = 0; cab_disp = 0; attached = PART_ANTENNA; l_go(LV_MENU, 0);
   }
   fails += golden_finish(argc, argv);
   printf("\n%s: %d failure(s)\n", fails ? "FAILED" : "ALL PASSED", fails);

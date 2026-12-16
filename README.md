@@ -76,6 +76,14 @@ the full cut until the stub is within 2%, and **ON TARGET** within 0.5%. The las
 line says what the finished stub blocks and passes across a feed line. It uses the
 HF ALL and VHF/UHF calibrations.
 
+**Choke Test** (this branch only): how much a common-mode choke blocks on each HF band,
+as bars in dB, with the worst band and its rough impedance at the top. Clip the PORT 1
+and PORT 2 centers together and the grounds together, press **MEASURE**, then put the
+choke between the two centers, with its coax center and shield joined at each end. Green
+is 30 dB or more (about 3000 ohm), yellow 20 dB or more. It needs no calibration. Keep the
+leads short and apart: what leaks past the choke limits the reading, on a real unit to
+about 38 dB on 10 m, so a very good choke can read a few dB off there.
+
 **Coax Test** (Lite 0.6+ and DT-1.06+): measure a cable with its far
 end open, then shorted, and it works out the cable's impedance (Z0), with no
 length or VF needed. Enter the real length first and it also works out the

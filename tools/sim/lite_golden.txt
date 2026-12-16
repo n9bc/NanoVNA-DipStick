@@ -1,4 +1,4 @@
-01_menu 948d2644a11f714e
+01_menu c06142434f2837d8
 02_cal_setup 6830f72bf1b1d314
 03_cal_open ab178ff035c319be
 04_cal_redo_open c1a269d392a7259b
@@ -33,14 +33,14 @@
 33_about ea17012287cad08d
 34_bands d139fe80c31bfead
 35_menu_power_on 1998a95f94618207
-36_menu_battery 54a684491794b9b3
-37_menu_battery_full dc16f4d5e37aa620
+36_menu_battery 9b4078fa0018b145
+37_menu_battery_full 5e96ada6767bcc02
 38_check_battery_gmrs ae7ee15abb7fd6e6
 39_check_battery_low db669bfac5affa03
 40_check_battery_empty 51685c1f887e4766
 41_check_no_battery_reading 43c5fc3100e3e4e6
-42_menu_more_above b45b9f144533a812
-43_menu_strip_clear ae9713f4536fda88
+42_menu_more_above 66e071bf6753a2ce
+43_menu_strip_clear 771ae2784f32d65a
 44_keypad_target 6d1ba9bf51b07d02
 45_keypad_target_error 3d1b768048a6d133
 46_keypad_tune 196ac0935f2ccecb
@@ -58,3 +58,12 @@
 58_stub_does_2open 8c05e89bdc98a5f8
 59_stub_does_2short 75cbc93ba4eb9b9c
 60_stub_far be5dcd489f5ca925
+61_choke_join 9889acc2e64c0e2f
+62_choke_not_joined 3c449ae610e259e8
+63_choke_put_in ebbd14140f8f1fcc
+64_choke_700 b1874c5861b3f513
+65_choke_1500 2e79cdc76bde3df4
+66_choke_5000 99cfa9401e98d4be
+67_choke_9000 bd64d8b6506a7fa1
+68_choke_hold 2f053da2df34379e
+69_choke_fell_off 62e13aaa76e4fbff

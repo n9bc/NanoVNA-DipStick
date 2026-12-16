@@ -46,7 +46,7 @@ void lcd_set_rotation(uint8_t r);
 #define C_BAD    RGB565(255, 60, 60)
 #define C_KEY    RGB565(40, 40, 40)
 
-enum { LV_MENU, LV_CHECK, LV_BANDS, LV_TUNE, LV_CHART, LV_CABLE, LV_COAX, LV_CAL_SETUP, LV_CAL_STEP, LV_CAL_DONE, LV_ABOUT, LV_HF, LV_SMITH, LV_KEYPAD, LV_SETTINGS, LV_STUB };
+enum { LV_MENU, LV_CHECK, LV_BANDS, LV_TUNE, LV_CHART, LV_CABLE, LV_COAX, LV_CAL_SETUP, LV_CAL_STEP, LV_CAL_DONE, LV_ABOUT, LV_HF, LV_SMITH, LV_KEYPAD, LV_SETTINGS, LV_STUB, LV_CHOKE };
 // PC link: USB or the board's serial pins, the stock CONNECTION setting. A unit
 // that had it on SERIAL before DipStick went in answers nothing over USB, and
 // the stock menu that changes it is gone (issue #20), so the menu lists it.
@@ -60,11 +60,11 @@ enum { LV_MENU, LV_CHECK, LV_BANDS, LV_TUNE, LV_CHART, LV_CABLE, LV_COAX, LV_CAL
 #endif
 // One table for both lists: the main menu is the entries up to Settings, and
 // the Settings list is the ones after it (LM_GEN on), as on the H4 (issue #97)
-enum { LM_CHECK, LM_TUNE, LM_CHART, LM_SMITH_E LM_HF, LM_CABLE, LM_COAX, LM_STUB, LM_CAL, LM_SET, LM_GEN, LM_ROT, LM_JOG, LM_PWR, LM_ITU, LM_LINK, LM_TOUCH, LM_DFU, LM_ABOUT, LM_COUNT };
+enum { LM_CHECK, LM_TUNE, LM_CHART, LM_SMITH_E LM_HF, LM_CABLE, LM_COAX, LM_STUB, LM_CHOKE, LM_CAL, LM_SET, LM_GEN, LM_ROT, LM_JOG, LM_PWR, LM_ITU, LM_LINK, LM_TOUCH, LM_DFU, LM_ABOUT, LM_COUNT };
 #define LM_MAIN_N  LM_GEN                  // entries on the main menu
 #define LM_SET_N   (LM_COUNT - LM_GEN)     // entries under Settings
 static const char *const l_menu[LM_COUNT] = {
-  "Antenna Check", "Tune Mode", "SWR Chart", LM_SMITH_S "HF Overview", "Cable Check", "Coax Test", "Stub Tuner", "Calibrate", "Settings", "Generator", "Screen", "Jog", "Power on", "ITU region", "PC link", "Touch cal", "Firmware", "About"
+  "Antenna Check", "Tune Mode", "SWR Chart", LM_SMITH_S "HF Overview", "Cable Check", "Coax Test", "Stub Tuner", "Choke Test", "Calibrate", "Settings", "Generator", "Screen", "Jog", "Power on", "ITU region", "PC link", "Touch cal", "Firmware", "About"
 };
 
 // ITU region, coded as on the H4: 0 or 1 = Region 2, 2 = Region 1, 3 = Region 3
@@ -100,6 +100,7 @@ static const struct { const char *name; float vf; } l_coax[] = {
 static const freq_t l_tune_steps[] = {1000, 10000, 100000, 1000000};
 #define L_TUNE_STEPS 4
 
+#define L_HF_BANDS 10                      // dt_bands[0..9]
 static struct {
   bool active, dirty, have, live;       // dirty: draw it all; live: only what a sweep changed
   uint8_t mode, dfu_armed;
@@ -125,6 +126,10 @@ static struct {
   float st_f;                            // the resonance, MHz
   uint8_t st_state;                      // ST_...
   bool st_half, st_short, st_fine;       // cutting a 1/2 wave; far end shorted; sweeping close in
+  // Choke Test: power through to PORT 2 in each HF band, leads joined and now
+  uint8_t ch_state;                      // CH_...
+  bool ch_hold;
+  float ch_ref[L_HF_BANDS], ch_now[L_HF_BANDS];
 } L;
 
 bool dt_ui_active(void) { return L.active; }
@@ -501,7 +506,6 @@ static void l_kp_enter(uint32_t unit) {
 //------------------------------------------------------------------------------
 #define L_HF_LO    1500000
 #define L_HF_HI   31000000
-#define L_HF_BANDS 10
 static void l_hf_open(void) {
   int s = dt_cal_slot_for(L_HF_LO, L_HF_HI);
   L.hf_ok = s >= 0;
@@ -798,6 +802,51 @@ static void l_stub_sweep(void) {                 // after every sweep
   L.st_state = ST_OK;
   float mid = (frequency0 / 2 + frequency1 / 2) * 1e-6f, off = f / mid;
   if (off < 0.96f || off > 1.04f) l_stub_window();
+}
+
+//------------------------------------------------------------------------------
+// Choke Test: how much a common-mode choke blocks on each HF band. The choke goes
+// between the centres of PORT 1 and PORT 2, shield and centre of its coax joined
+// at each end, and the two grounds together. Everything is relative to a reading
+// with the two leads joined, so it needs no calibration, and uses none.
+//------------------------------------------------------------------------------
+enum { CH_ASK, CH_BADREF, CH_RUN };
+// Raw |S21| on a 2.8" H over 1.8-29.7 MHz: about 0.77 joined, 0.0002 to 0.01 with nothing on
+// the ports. Below 0.1 (power 0.01) the leads aren't joined, or the choke is already in.
+#define L_CHOKE_REF_MIN 0.01f
+#define L_CHOKE_GOOD    30                       // dB, about 3000 ohm
+#define L_CHOKE_OK      20                       // dB, about 900 ohm
+// More than this on 160 m (18000 ohm) is open leads, not a choke
+#define L_CHOKE_OPEN    45
+
+static void l_choke_read(float *p) {             // the three points nearest each band's centre
+  for (int b = 0; b < L_HF_BANDS; b++) {
+    int i = (int)((dt_band_center(b) - frequency0) / ((frequency1 - frequency0) / (sweep_points - 1)));
+    if (i < 1) i = 1;
+    if (i > sweep_points - 2) i = sweep_points - 2;
+    p[b] = 1e-12f;
+    for (int k = i - 1; k <= i + 1; k++) p[b] += measured[1][k][0] * measured[1][k][0] + measured[1][k][1] * measured[1][k][1];
+    p[b] /= 3;
+  }
+}
+static void l_choke_open(void) {
+  dt_enter();
+  cal_status = 0;                                // raw readings; l_cx_restore brings it back
+  L.ch_state = CH_ASK;
+  l_go(LV_CHOKE, 0);
+}
+static void l_choke_main(void) {                 // MEASURE with the leads joined, then HOLD
+  L.dirty = true;
+  if (L.ch_state == CH_RUN) { L.ch_hold = !L.ch_hold; return; }
+  l_busy();
+  dt_sweep_now(1800000, 29700000, SWEEP_POINTS_MAX);
+  l_choke_read(L.ch_ref);
+  L.ch_state = CH_RUN;
+  L.ch_hold = false;
+  for (int b = 0; b < L_HF_BANDS; b++) {
+    L.ch_now[b] = L.ch_ref[b];
+    if (L.ch_ref[b] < L_CHOKE_REF_MIN) L.ch_state = CH_BADREF;
+  }
 }
 
 //------------------------------------------------------------------------------
@@ -1299,6 +1348,48 @@ static void l_stub_screen(void) {
   l_keys("MENU", "1/4-1/2", "TARGET", "COAX");
 }
 
+static pixel_t l_choke_color(int db) { return db >= L_CHOKE_GOOD ? C_GOOD : db >= L_CHOKE_OK ? C_ACCENT : C_BAD; }
+static void l_choke_screen(void) {
+  char b[24];
+  l_title("CHOKE TEST", NULL);
+  if (!l_live) l_fill(0, L_BAR_H, L_W, L_KEYS_Y - L_BAR_H, C_BG);
+  if (L.ch_state != CH_RUN) {
+    bool bad = L.ch_state == CH_BADREF;
+    l_text(8, 30, 0, 2, bad ? C_WARN : C_TEXT, C_BG, bad ? "Leads not joined" : "Join the leads");
+    l_lines(8, 62, 1, C_MUTED, 16, "Clip the PORT 1 and PORT 2 centers\ntogether, and their grounds together.\nLeave the choke out. Press MEASURE.\n \nThen put the choke between the two\ncenters. At each end of the choke, join\nits coax center and shield.");
+    l_keys("MENU", NULL, NULL, "MEASURE");
+    return;
+  }
+  int worst = 0;
+  float wr = 0;
+  bool open = vna_log10f_x_10(L.ch_now[0] / L.ch_ref[0]) < -L_CHOKE_OPEN;   // no choke there: don't show it as a good one
+  for (int k = 0; k < L_HF_BANDS; k++) {
+    float r = L.ch_now[k] / L.ch_ref[k];         // power, 1 = nothing blocked
+    if (r > wr) { wr = r; worst = k; }
+    int db = r < 1 ? (int)(0.5f - vna_log10f_x_10(r)) : 0, y = 72 + k * 19;
+    int w = (db > 40 ? 40 : db) * 7 / 2;         // 3.5 pixels a dB, full at 40
+    l_text(8, y + 2, 0, 1, C_TEXT, C_BG, dt_bands[k].name);
+    l_fill(44, y, w, 13, open ? C_MUTED : l_choke_color(db));
+    l_fill(44 + w, y, 140 - w, 13, C_BG);
+    l_fill(44 + L_CHOKE_GOOD * 7 / 2, y, 1, 13, C_TEXT);
+    plot_printf(b, sizeof b, "%d dB", db);
+    l_textf(L_W - 8, y + 2, 2, 1, C_TEXT, C_BG, 44, b);
+  }
+  int db = wr < 1 ? (int)(0.5f - vna_log10f_x_10(wr)) : 0;
+  plot_printf(b, sizeof b, open ? "OPEN?" : "%d dB", db);
+  l_textf(8, 28, 0, 4, open ? C_WARN : l_choke_color(db), C_BG, 116, b);
+  plot_printf(b, sizeof b, "WORST: %s", dt_bands[worst].name);
+  l_textf(L_W - 8, 28, 2, 1, C_TEXT, C_BG, 112, b);
+  // A choke in a 50 ohm system passes 100 / (100 + Z), taking Z as resistance
+  plot_printf(b, sizeof b, "about %.1fk ohm", ARG_F(wr < 1 ? 0.1f / vna_sqrtf(wr) - 0.1f : 0));
+  l_textf(L_W - 8, 46, 2, 1, C_MUTED, C_BG, 112, b);
+  l_hline(65, C_LINE);
+  const char *t = L.ch_hold ? "HOLDING" : wr > 0.5f ? "Put the choke between the leads." :
+                  open ? "Is the choke connected?" : "Line: 30 dB, a good choke.";
+  l_textf(8, 264, 0, 1, L.ch_hold || t[0] != 'L' ? C_WARN : C_MUTED, C_BG, L_W - 16, t);
+  l_keys("MENU", "NEW REF", NULL, L.ch_hold ? "RUN" : "HOLD");
+}
+
 static void l_coax_screen(void) {
   char b[40];
   bool feet = !(L_CFG_FLAGS & L_FLAG_METRES);
@@ -1459,6 +1550,7 @@ static void l_render(void) {
     case LV_CABLE:     l_cable_screen(); break;
     case LV_COAX:      l_coax_screen(); break;
     case LV_STUB:      l_stub_screen(); break;
+    case LV_CHOKE:     l_choke_screen(); break;
     case LV_CAL_STEP:  l_cal_step_screen(); break;
     case LV_CAL_DONE:  l_cal_done_screen(); break;
     case LV_ABOUT:     l_about_screen(); break;
@@ -1491,6 +1583,7 @@ static void l_back(void) {
       l_go(LV_MENU, LM_COAX); break;
     case LV_SETTINGS: l_go(LV_MENU, LM_SET); break;
     case LV_STUB: l_save_coax(); l_cx_restore(); l_go(LV_MENU, LM_STUB); break;
+    case LV_CHOKE: l_cx_restore(); l_go(LV_MENU, LM_CHOKE); break;
     case LV_ABOUT: l_go(LV_SETTINGS, LM_ABOUT - LM_GEN); break;
     case LV_CABLE: l_save_coax(); l_go(LV_MENU, LM_CABLE); break;
     case LV_BANDS: case LV_CHECK: case LV_CHART: case LV_SMITH: case LV_CAL_SETUP: case LV_CAL_DONE:
@@ -1524,6 +1617,7 @@ static void l_select(void) {
         case LM_CABLE: L.saved_coax = L_CFG_COAX; L.cab_done = 0; l_go(LV_CABLE, 0); break;
         case LM_COAX:  L.cx_step = 0; L.cx_err = 0; if (!L.cx_lstep) L.cx_lstep = 1; l_go(LV_COAX, 0); break;
         case LM_STUB:  L.saved_coax = L_CFG_COAX; if (L.st_target) l_stub_open(); else l_kp_open(2); break;   // a target first
+        case LM_CHOKE: l_choke_open(); break;
         case LM_CAL:   l_go(LV_CAL_SETUP, 0); break;
         case LM_SET:   l_go(LV_SETTINGS, 0); break;
         case LM_GEN:   config._band_mode = (config._band_mode + 1) % 3; si5351_set_band_mode(config._band_mode); config_save(); L.dirty = true; break;
@@ -1571,6 +1665,7 @@ static void l_select(void) {
     case LV_TUNE: L.tune_step = (L.tune_step + 1) % L_TUNE_STEPS; L.live = true; break;
     case LV_CABLE: l_cable_measure(); break;
     case LV_STUB: l_kp_open(2); break;
+    case LV_CHOKE: l_choke_main(); break;
     case LV_COAX:                                // jog push: the main key
       if (L.cx_step == 0) { L.cx_step = 1; L.dirty = true; }
       else if (L.cx_step == 1) l_cx_open();
@@ -1652,6 +1747,11 @@ static void l_key(int k) {
       if (k == 1) { L.st_half = !L.st_half; l_stub_find(); L.dirty = true; }
       if (k == 2) l_kp_open(2);
       if (k == 3) l_move(1);
+      break;
+    case LV_CHOKE:                                  // MENU, NEW REF, -, MEASURE or HOLD
+      if (k == 0) l_back();
+      if (k == 1 && L.ch_state == CH_RUN) { L.ch_state = CH_ASK; L.dirty = true; }
+      if (k == 3) l_choke_main();
       break;
     case LV_COAX:
       if (L.cx_step == 0) {
@@ -1791,6 +1891,8 @@ bool dt_ui_draw(uint16_t redraw) {
     } else if (L.view == LV_STUB) {
       l_stub_sweep();
       L.live = true;
+    } else if (L.view == LV_CHOKE) {
+      if (L.ch_state == CH_RUN && !L.ch_hold) { l_choke_read(L.ch_now); L.live = true; }
     } else if (L.view == LV_CHECK || L.view == LV_CHART || L.view == LV_SMITH || (L.view == LV_HF && L.hf_ok)) {
       dt_analyze(&L.res);
       L.have = true;

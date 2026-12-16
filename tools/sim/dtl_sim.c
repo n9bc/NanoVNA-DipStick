@@ -281,6 +281,17 @@ static double complex raw_reading(int part, double f) {
   return raw_scale * (gain * part_gamma(part, f) * cexp(-I * 2 * M_PI * f * 1.2e-9) + 0.02);
 }
 
+// PORT 2, uncalibrated: how the two leads are connected. The gain (0.77) and the leakage with nothing
+// connected (0.0002 at 1.8 MHz to 0.01 at 28.6) were measured on a real 2.8" H.
+enum { THRU_NONE, THRU_JOINED, THRU_CHOKE };
+static int thru = THRU_NONE;
+static double choke_r = 5000, choke_f = 10e6, choke_q = 0.5;   // the choke: a lossy parallel resonance
+static double complex choke_z(double f) { return choke_r / (1 + I * choke_q * (f / choke_f - choke_f / f)); }
+static double complex thru_reading(double f) {
+  double complex s = thru == THRU_JOINED ? 1 : thru == THRU_CHOKE ? 100 / (100 + choke_z(f)) : 0;
+  return 0.77 * s * cexp(-I * 2 * M_PI * f * 2e-9) + 0.01 * I * pow(f / 28.6e6, 1.4);
+}
+
 static int glitch;
 static double sim_noise;               // random error on each reading, the same every run
 static double sim_rnd(void) { static uint32_t r = 1; r = r * 1664525u + 1013904223u; return (r >> 8) / 8388608.0 - 1.0; }
@@ -291,6 +302,10 @@ static void sim_sweep(void) {
     if (glitch && sweep_points > 50 && (i == 23 || i == 117)) g = -g;   // one-point spikes, as at a generator mode change
     if (sim_noise) g += sim_noise * (sim_rnd() + I * sim_rnd());
     measured[0][i][0] = creal(g); measured[0][i][1] = cimag(g);
+    g = thru_reading(f);
+    if (cal_status & CALSTAT_APPLY) g *= 0.2;   // PORT 2 was never calibrated, so a calibration spoils it
+    if (sim_noise && thru) g += sim_noise * 0.01 * (sim_rnd() + I * sim_rnd());
+    measured[1][i][0] = creal(g); measured[1][i][1] = cimag(g);
   }
 }
 static void cal_collect(int type) {
@@ -776,7 +791,7 @@ int main(int argc, char **argv) {
   }
   // issue #97: the settings live under Settings, as on the H4
   for (int g = 0; g < 4 && L.view != LV_MENU; g++) long_push();
-  expect("main menu: the screens, Calibrate, then Settings", l_list_len() == LM_MAIN_N && !strcmp(l_menu_label(LM_MAIN_N - 1), "Settings") && LM_MAIN_N <= L_ROWS + 2);
+  expect("main menu: the screens, Calibrate, then Settings", l_list_len() == LM_MAIN_N && !strcmp(l_menu_label(LM_MAIN_N - 1), "Settings") && LM_MAIN_N <= 2 * L_ROWS);
   L.sel = LM_SET; push(); expect("Settings opens its own list", L.view == LV_SETTINGS && L.sel == 0 && l_list_len() == LM_SET_N);
   expect("Settings lists Generator to About", !strcmp(l_set_label(0), "Generator") && !strcmp(l_set_label(LM_SET_N - 1), "About"));
   long_push(); expect("long push in Settings: the main menu, on Settings", L.view == LV_MENU && L.sel == LM_SET);
@@ -1092,6 +1107,40 @@ int main(int argc, char **argv) {
     keyl("TARGET"); stub_type("46"); attached = PART_CABLE; cab_end = 1; cab_len = 299.792458 * 0.66 / 4 / 40; if (L.st_half) keyl("1/4-1/2"); for (int i = 0; i < 4; i++) loop_once();
     expect("a resonance between the calibrations: an estimate, and it says so", L.st_state == ST_FAR && L.st_f > 38 && L.st_f < 42); screen("stub_far");
     l_key(0); sim_noise = 0; cab_disp = 0; attached = PART_ANTENNA; l_go(LV_MENU, 0);
+  }
+  printf("Choke Test\n");
+  {
+    for (int g = 0; g < 4 && L.view != LV_MENU; g++) long_push();
+    sim_noise = 0.02; int band = dt_band; uint16_t cs = cal_status;
+    L.sel = LM_CHOKE; push(); expect("opens asking for the leads to be joined", L.view == LV_CHOKE && L.ch_state == CH_ASK); screen("choke_join");
+    expect("and measures without the calibration", cal_status == 0);
+    thru = THRU_NONE; keyl("MEASURE"); expect("nothing connected: not taken as a reference", L.ch_state == CH_BADREF); screen("choke_not_joined");
+    thru = THRU_CHOKE; choke_r = 2000; keyl("MEASURE"); expect("a choke already in place: refused too", L.ch_state == CH_BADREF);
+    thru = THRU_JOINED; push(); expect("leads joined: the jog push takes the reference", L.ch_state == CH_RUN); loop_once(); screen("choke_put_in");
+    thru = THRU_CHOKE;
+    static const double cr[] = {700, 1500, 5000, 9000};
+    for (unsigned i = 0; i < sizeof cr / sizeof *cr; i++) {
+      choke_r = cr[i]; loop_once(); loop_once();
+      double worst = 0;
+      for (int b = 0; b < L_HF_BANDS; b++) {
+        double real = -20 * log10(cabs(100 / (100 + choke_z(dt_band_center(b))))), got = -10 * log10(L.ch_now[b] / L.ch_ref[b]);
+        // the unit's own leakage: larger errors where it is close to what the choke lets through
+        double leak = 0.01 * pow(dt_band_center(b) / 28.6e6, 1.4) / 0.77 * pow(10, real / 20), allow = 0.7 + 20 * log10(1 + leak);
+        if (leak < 0.9 && -20 * log10(1 - leak) + 0.7 > allow) allow = -20 * log10(1 - leak) + 0.7;
+        if (fabs(got - real) / allow > worst) worst = fabs(got - real) / allow;
+        if (b == 0 || b == 3 || b == 9) printf("    %4.0f ohm choke, %-4s really %.1f dB, read %.1f\n", cr[i], dt_bands[b].name, real, got);
+      }
+      char m[80]; snprintf(m, sizeof m, "a %.0f ohm choke reads right on every band, within the unit's leakage", cr[i]); expect(m, worst <= 1);
+      snprintf(m, sizeof m, "choke_%.0f", cr[i]); screen(m);
+    }
+    sim_noise = 0; choke_r = 700; loop_once(); live_check("Choke Test, a worse choke"); choke_r = 9000; loop_once(); live_check("Choke Test, a better choke"); choke_r = 5000; loop_once();
+    keyl("HOLD"); float was = L.ch_now[5]; choke_r = 700; loop_once(); expect("HOLD keeps the reading", L.ch_hold && L.ch_now[5] == was); screen("choke_hold");
+    keyl("RUN"); loop_once(); expect("RUN carries on", !L.ch_hold && L.ch_now[5] != was);
+    thru = THRU_NONE; loop_once(); screen("choke_fell_off");
+    expect("a choke that fell off is not passed as a good one: it asks", -10 * log10(L.ch_now[0] / L.ch_ref[0]) > L_CHOKE_OPEN);
+    keyl("NEW REF"); expect("NEW REF: asks again", L.ch_state == CH_ASK);
+    keyl("MENU"); expect("MENU: the menu, on Choke Test, the band and its calibration back", L.view == LV_MENU && L.sel == LM_CHOKE && dt_band == band && cal_status == cs && cs);
+    l_go(LV_MENU, 0);
   }
   fails += golden_finish(argc, argv);
   printf("\n%s: %d failure(s)\n", fails ? "FAILED" : "ALL PASSED", fails);

@@ -1619,9 +1619,45 @@ void dt_ui_enter(void) {
   l_go(LV_MENU, LM_CHECK);
 }
 
+// Power-on logo, about 1.5 seconds. The jog, a tap or a console command ends it early.
+#include "dtl_splash.h"
+#define L_SPLASH_MS 1500
+static void l_splash(void) {
+  l_fill(0, 0, L_W, L_H, C_BG);
+  const pixel_t col[2] = {C_ACCENT, C_TEXT};       // the mast, the callsign
+  const uint8_t *p = l_splash_bits;
+  int run = 0, a = 0, rows = SPI_BUFFER_SIZE / L_SPLASH_W;
+  for (int y = 0; y < L_SPLASH_H; y += rows) {
+    if (rows > L_SPLASH_H - y) rows = L_SPLASH_H - y;
+    pixel_t *buf = spi_buffer;
+    for (int r = y; r < y + rows; r++) {
+      uint16_t c = L_SWAP(col[r >= L_SPLASH_SPLIT]);
+      for (int x = 0; x < L_SPLASH_W; x++) {
+        if (!run) {                                // next byte: a run, or one edge pixel
+          uint8_t b = *p++;
+          if (b & 0x80) { run = 1; a = b & 15; }
+          else          { run = (b & 63) + 1; a = (b & 0x40) ? 15 : 0; }
+        }
+        run--;
+        // the background is black, so a shade is that part of each colour
+        uint16_t v = !a ? 0 : a == 15 ? c : (uint16_t)(((c >> 11) * a / 15) << 11 | (((c >> 5) & 63) * a / 15) << 5 | (c & 31) * a / 15);
+        *buf++ = L_SWAP(v);
+      }
+    }
+    lcd_bulk((L_W - L_SPLASH_W) / 2, 30 + y, L_SPLASH_W, rows);
+  }
+  l_text(L_W / 2, 268, 1, 1, C_MUTED, C_BG, "DipStick " DT_LITE_VERSION);
+  for (int t = 0; t < L_SPLASH_MS && !operation_requested && !dt_console_waiting(); t += 20) chThdSleepMilliseconds(20);
+  // Use up the press that ended it, so it does not also open something
+  if (operation_requested & OP_LEVER) btn_check();
+  if (operation_requested & OP_TOUCH) l_touch_wait_up_or_cmd();
+  operation_requested = 0;
+}
+
 void dt_ui_start(void) {
   dt_itu_apply(l_itu_load());
   dt_ui_enter();
+  l_splash();
   int b = (int)(L_CFG_BAND & 0x1F) - 1;
   if (b >= 0 && b < DT_BAND_COUNT && dt_band_cal_slot(b) >= 0) {
     l_open_band(b);                              // the band is kept either way: Antenna Check opens on it

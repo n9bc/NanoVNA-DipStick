@@ -111,6 +111,13 @@ static uint32_t usb_pm_alloc(USBDriver *usbp, size_t size) {
   return next;
 }
 
+/* Faster 16-bit copies, only on cores that allow them at any address. Buffers can start
+   at an odd one (GET_CONFIGURATION sends from there), and that is a HardFault on the
+   Cortex-M0.*/
+#if defined(__ARM_FEATURE_UNALIGNED)
+#define STM32_USB_USE_WORD_COPY
+#endif
+
 /**
  * @brief   Reads from a dedicated packet buffer.
  *
@@ -120,7 +127,6 @@ static uint32_t usb_pm_alloc(USBDriver *usbp, size_t size) {
  *
  * @notapi
  */
-#define STM32_USB_USE_WORD_COPY
 static size_t usb_packet_read_to_buffer(usbep_t ep, uint8_t *buf) {
   size_t i, n;
   stm32_usb_descriptor_t *udp = USB_GET_DESCRIPTOR(ep);
@@ -226,7 +232,12 @@ static void usb_serve_endpoints(USBDriver *usbp, uint32_t istr) {
   uint32_t epr = STM32_USB->EPR[ep];
   const USBEndpointConfig *epcp = usbp->epc[ep];
 
-  if ((istr & ISTR_DIR) == 0U) {
+  /* A finished transmission goes first. When both events are pending ISTR_DIR only
+     reports the OUT one, but on EP0 the order matters: the IN status of one request
+     and the SETUP of the next can wait together (a PC opening the serial port), and
+     the two directions share ep0_state. Taking the SETUP first let the old IN event
+     advance the new transfer's byte count.*/
+  if (epr & EPR_CTR_TX) {
     /* IN endpoint, transmission.*/
     EPR_CLEAR_CTR_TX(ep);
 
@@ -236,7 +247,7 @@ static void usb_serve_endpoints(USBDriver *usbp, uint32_t istr) {
     } else {                        /* Transfer completed, invokes the callback.*/
       _usb_isr_invoke_in_cb(usbp, ep);
     }
-  } else {
+  } else if (epr & EPR_CTR_RX) {    /* Neither is set if a bus reset has just cleared them.*/
     /* OUT endpoint, receive.*/
     EPR_CLEAR_CTR_RX(ep);
 

@@ -37,7 +37,11 @@ typedef uint32_t systime_t;
 #define __LCD_BRIGHTNESS__
 enum { ST_START, ST_STOP, ST_CENTER, ST_SPAN, ST_CW };
 #define SWEEP_POINTS_MIN 21
+#ifdef DT_FV2
+#define FREQUENCY_MIN 50000U
+#else
 #define FREQUENCY_MIN 600
+#endif
 #define FREQUENCY_MAX 2700000000U
 enum { TRC_LOGMAG = 0, TRC_SMITH = 3, TRC_SWR = 6, TRC_R = 9, TRC_X = 10 };
 #define MEASURE_NONE 0
@@ -158,14 +162,19 @@ static void set_trace_enable(int t, bool e) { trace[t].enabled = e; }
 static void plot_set_measure_mode(int m) { measure_mode = m; }
 static void request_to_redraw(int f) { (void)f; }
 static const properties_t *get_properties(int id) { return slot_used[id] ? &slots[id] : NULL; }
-static void set_sweep_points(int n) { sweep_points = n; }
+// As main.c: a sweep that completed is fresh until update_frequencies() changes what is swept.
+// set_sweep_frequency() and load_properties() always call it, set_sweep_points() when the count changes.
+static bool dt_sweep_fresh;
+static void set_sweep_points(int n) { if (n != sweep_points) dt_sweep_fresh = false; sweep_points = n; }
 static void set_sweep_frequency(int t, freq_t f) {
+  dt_sweep_fresh = false;
   if (t == ST_CW) { frequency0 = frequency1 = f; return; }
   if (t == ST_START) { frequency0 = f; if (frequency1 < f) frequency1 = f; }
   else { frequency1 = f; if (frequency0 > f) frequency0 = f; }
 }
 static int load_properties(int id) {
   const properties_t *p = &slots[id];
+  dt_sweep_fresh = false;
   cal_status = p->_cal_status; cal_frequency0 = p->_cal_frequency0; cal_frequency1 = p->_cal_frequency1;
   cal_sweep_points = p->_cal_sweep_points; frequency0 = p->_frequency0; frequency1 = p->_frequency1; sweep_points = p->_sweep_points;
   current_props._reserved = p->_reserved;
@@ -345,6 +354,7 @@ static const char *view_name[] = {"MENU", "CHECK", "MULTI", "GROUPS", "BANDS", "
 
 static void loop_once(void) {           // one pass of the firmware's main loop
   sim_sweep();
+  dt_sweep_fresh = true;                 // main.c: the sweep completed
   if (!dt_ui_draw(REDRAW_PLOT)) {}
   sim_now += 300;
 }
@@ -656,6 +666,8 @@ static int dt_sim_fv2(void) {
   { int runs = touch_cal_runs; row(S_TOUCH, list_row_h());
     expect("touch calibration by a tap starts only once the finger is up", touch_cal_runs == runs + 1 && touch_cal_finger_down == 0); }
   dt_select_band(5); dt_band = 5; dt_go(V_CHECK, 0); loop_once(); dt_tune_open(); loop_once(); keyl("FREQ");
+  strcpy(U.kp, "25"); keyl("kHz"); dt_build_model();
+  expect("25 kHz refused on F V2 (50 kHz min)", U.view == V_KEYPAD && U.kp_err && strstr(U.kp_err, "50 kHz"));
   strcpy(U.kp, "9000"); keyl("MHz"); dt_build_model();
   expect("too high a frequency: the message does not name the H4", U.view == V_KEYPAD && U.kp_err && !strstr(U.kp_err, "H4"));
   keyl("BACK");
@@ -767,6 +779,11 @@ int main(int argc, char **argv) {
         dt_build_model(); expect(T("...with REDO OPEN offered"), !strcmp(M.keys[2], "REDO OPEN"));
       }
       keyl("BACK");
+      CALSTART(); attached = PART_LOAD; push(); attached = PART_SHORT; push();
+      if (U.cal_warn == 4) keyl("IGNORE");           // ignore step-2 warning to test OPEN/LOAD swap at step 3
+      attached = PART_OPEN; push();
+      expect(T("swapped OPEN and LOAD caught at LOAD step"), U.cal_step == 2 && U.cal_warn == 4);
+      keyl("BACK");
       CALSTART(); attached = PART_OPEN; push(); attached = PART_LOAD; push(); dt_build_model();
       expect(T("LOAD at the SHORT step caught"), U.cal_warn == 3);
       keyl("BACK");
@@ -871,6 +888,15 @@ int main(int argc, char **argv) {
   keyl("MENU"); expect_view(V_MENU, M_CHECK);
   dt_select_band(5); dt_band = 5; dt_go(V_CHECK, 0); loop_once();
 
+  printf("4g. A band step is not analysed with the old band's sweep\n");
+  expect("20m swept and analysed", U.have && dt_band == 5);
+  // One firmware pass: the 20m sweep completes, the band steps up in ui_process(), and
+  // draw_all() runs before any 17m sweep (main.c: sweep, ui_process, draw_all)
+  dt_sweep_fresh = true; dt_band_step(1); dt_ui_draw(REDRAW_PLOT);
+  expect("17m shows no result from the 20m sweep", dt_band == 6 && !U.have);
+  loop_once(); expect("17m's own sweep is analysed", U.have && U.res.f_dip >= frequency0 && U.res.f_dip <= frequency1);
+  dt_select_band(5); dt_band = 5; dt_go(V_CHECK, 0); loop_once();
+
   printf("4f. Target SWR is the big number, best SWR in its own row\n");
   dt_build_model();
   expect("big number is the SWR at the 14.175 target, worse than the dip", M.t_swr > M.swr + 0.1f && fabsf(M.swr - 1.20f) < 0.02f);
@@ -946,8 +972,17 @@ int main(int argc, char **argv) {
   shot("tune_capacitive");
   keyl("STEP"); keyl("STEP"); keyl("STEP"); keyl("STEP"); expect("STEP wraps round to 10 kHz", dt_tune_steps[U.tune_step] == 10000);
   U.tune_f = 600000000; dt_tune_apply(); loop_once(); dt_build_model();
-  expect("no calibration at 600 MHz: warned", U.tune_cal < 0 && M.uncal);
+  expect("no calibration at 600 MHz: warned and stale cal cleared", U.tune_cal < 0 && M.uncal && !(cal_status & CALSTAT_APPLY));
   shot("tune_uncal");
+  U.tune_f = 14050000; dt_tune_apply(); loop_once();
+  expect("back at 14.050 MHz: SWR 1.20", U.tune_have && fabsf(U.tune_swr - 1.20f) < 0.03f);
+  // One firmware pass: the 14.050 sweep completes, the jog steps to 14.150 in ui_process(),
+  // and draw_all() runs before the 14.150 sweep
+  dt_sweep_fresh = true; U.tune_f = 14150000; dt_tune_apply(); dt_ui_draw(REDRAW_PLOT);
+  expect("14.150 MHz is not given the 14.050 reading", !U.tune_have && U.tune_best == 0);
+  loop_once(); expect("its own reading follows (SWR 1.30), and best is that reading, not 1.20",
+                      U.tune_have && U.tune_swr > 1.25f && fabsf(U.tune_best - U.tune_swr) < 1e-4f);
+  U.tune_f = 600000000; dt_tune_apply(); loop_once();
   printf("4e. Typing a frequency\n");
   keyl("FREQ"); expect_view(V_KEYPAD, 0);
   dt_build_model(); expect("Tune's number pad: its own title, no RESET key", !U.kp_target && !strcmp(M.title, "ENTER FREQUENCY") && !M.keys[3]);
@@ -960,7 +995,7 @@ int main(int argc, char **argv) {
   tap(20, DT_KP_Y + 3 * DT_KP_ROW_H + 30); expect("only one decimal point", !strcmp(U.kp, "14.074"));
   dt_build_model(); shot("keypad");
   keyl("MHz"); expect_view(V_TUNE, 0);
-  expect("MHz: 14.074 MHz", U.tune_f == 14074000 && frequency0 == 14074000);
+  expect("MHz: 14.074 MHz", U.tune_f == 14074000 && frequency0 == 14074000 && (cal_status & CALSTAT_APPLY));
   expect("step kept at 10 kHz", dt_tune_steps[U.tune_step] == 10000);
   loop_once(); expect("measures there", U.tune_have && U.tune_cal >= 0);
   tap(160, DT_STATUS_H + 100 + 10); expect_view(V_KEYPAD, 0);

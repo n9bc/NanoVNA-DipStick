@@ -941,7 +941,13 @@ bool dt_ui_draw(uint16_t redraw) {
       DT_LOG("alive act%d v%d sweeps%u renders%u flushes%u", U.active, U.view, dt_dbg_sweeps, dt_dbg_renders, dt_dbg_flushes); } }
 #endif
   if (!U.active) return false;
-  if (redraw & REDRAW_PLOT) {            // a sweep finished
+  if ((redraw & REDRAW_PLOT) && !dt_sweep_fresh) {
+    // What is swept changed (update_frequencies() asks for REDRAW_PLOT too) and no sweep of
+    // it has completed: measured[] still holds the old one, so show nothing until it has
+    U.have = false; U.tune_have = 0;
+    U.dirty = true;
+  } else if (redraw & REDRAW_PLOT) {     // a sweep of what is on screen finished
+    dt_sweep_fresh = false;
     dt_analyze(&U.res);
     U.have = true;
     if (U.view == V_CHECK || U.view == V_CHART) U.dirty = true;
@@ -958,6 +964,13 @@ bool dt_ui_draw(uint16_t redraw) {
       U.dirty = true;
     }
   }
+#ifdef REDRAW_BATTERY
+  if (redraw & REDRAW_BATTERY) {
+    static int8_t last_bat = -2;
+    int8_t b = dt_battery_pct();
+    if (b != last_bat) { last_bat = b; U.dirty = true; }
+  }
+#endif
   if (U.dirty) dt_render();
   return true;
 }
@@ -1079,8 +1092,8 @@ static uint8_t dt_cal_check(uint8_t step) {
     if (step == 1) {
       float sum2 = (o[0] + s[0]) * (o[0] + s[0]) + (o[1] + s[1]) * (o[1] + s[1]);
       float dif2 = (o[0] - s[0]) * (o[0] - s[0]) + (o[1] - s[1]) * (o[1] - s[1]);
-      if (sum2 <= 0.81f * dif2) continue;                              // |o + s| <= 0.9 |o - s|: not clearly wrong
       float mo2 = o[0] * o[0] + o[1] * o[1], ms2 = s[0] * s[0] + s[1] * s[1];
+      if (sum2 <= 0.81f * dif2 && mo2 <= 16.0f * ms2 && ms2 <= 16.0f * mo2) continue;
       if (s[0] * o[0] + s[1] * o[1] > 0 && mo2 < 4 * ms2 && ms2 < 4 * mo2) votes_open++;   // the same part twice
       else if (ms2 < mo2) votes_load++;                                // this step read far smaller: a load
       else votes_open_load++;                                          // the OPEN step read far smaller
@@ -1093,7 +1106,7 @@ static uint8_t dt_cal_check(uint8_t step) {
           float sum2 = (o[0] + s[0]) * (o[0] + s[0]) + (o[1] + s[1]) * (o[1] + s[1]);
           if (sum2 <= 0.16f * span2) votes_open++;                     // OPEN and SHORT were a clear pair: this is the OPEN again
           else votes_open_load++;                                      // not clear which of the two was wrong
-        }
+        } else if (dshort > 2.25f * span2) votes_open_load++;          // OPEN and LOAD were swapped
       }
       else if (dshort < 0.0625f * span2) votes_short++;
     }
@@ -1470,7 +1483,7 @@ static void dt_open_band(int b) {
   U.cmp_seq = 0;
   if (dt_band_cal_slot(b) < 0) {                   // no calibration covers it: calibrate first
     dt_band = b;
-    int sel = 3;
+    int sel = DT_CAL_PRESETS;
     for (int i = 0; i < DT_CAL_PRESETS; i++)
       if (dt_band_lo(b) >= dt_cal_ranges[i].lo && dt_band_hi(b) <= dt_cal_ranges[i].hi) { sel = i; break; }
     dt_go(V_CAL_SETUP, sel);
@@ -1671,11 +1684,13 @@ static void dt_kp_enter(uint32_t unit) {
     return;
   }
   if (!U.kp[0]) { dt_go(V_TUNE, 0); return; }      // nothing typed: back unchanged
-  if (f < DT_KP_MIN || f > FREQUENCY_MAX) {
+  freq_t fmin = FREQUENCY_MIN > DT_KP_MIN ? FREQUENCY_MIN : DT_KP_MIN;
+  if (f < fmin || f > FREQUENCY_MAX) {
+    const char *low_msg = fmin >= 50000 ? "Too low: 50 kHz or more" : "Too low: 10 kHz or more";
 #ifdef DT_V2
-    U.kp_err = f && f < DT_KP_MIN ? "Too low: 10 kHz or more" : "Too high for this unit";
+    U.kp_err = f && f < fmin ? low_msg : "Too high for this unit";
 #else
-    U.kp_err = f && f < DT_KP_MIN ? "Too low: 10 kHz or more" : "Too high for the H4";
+    U.kp_err = f && f < fmin ? low_msg : "Too high for the H4";
 #endif
     U.dirty = true;
     return;
@@ -1865,7 +1880,7 @@ static void dt_key(int k) {
     if (k == 3) dt_band_step(1);
     if (k == 4) {
       if (!dt_cal_ok()) {                           // CAL: calibrate this band's range
-        int sel = dt_band >= 0 ? 3 : 0;
+        int sel = dt_band >= 0 ? DT_CAL_PRESETS : 0;
         for (int i = 0; dt_band >= 0 && i < DT_CAL_PRESETS; i++)
           if (dt_band_lo(dt_band) >= dt_cal_ranges[i].lo && dt_band_hi(dt_band) <= dt_cal_ranges[i].hi) { sel = i; break; }
         dt_go(V_CAL_SETUP, sel);

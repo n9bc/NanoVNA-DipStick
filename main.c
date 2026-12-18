@@ -277,6 +277,11 @@ static THD_FUNCTION(Thread1, arg)
     } else {
       __WFI();
     }
+#ifdef __DT_UI__
+    // Set before the shell and ui_process() run: if either changes what is swept,
+    // update_frequencies() clears it again and the DT screens wait for the next sweep
+    if (completed) dt_sweep_fresh = true;
+#endif
     // Run Shell command in sweep thread
     while (shell_function) {
       shell_function(shell_nargs - 1, &shell_args[1]);
@@ -326,6 +331,19 @@ toggle_sweep(void)
 {
   sweep_mode ^= SWEEP_ENABLE;
 }
+
+#ifdef __DT_LITE__
+#include "vna_modules/dtl_host.c"
+
+// What the console's `resume` does: Lite runs it on a key or a touch while paused, and when
+// dtl_host_done() says the PC program is done with the unit
+void dtl_resume_sweep(void)
+{
+  dtl_host_pause = 0;
+  update_frequencies();
+  resume_sweep();
+}
+#endif
 
 //
 //  Optimized Kaiser window functions for transform domain
@@ -548,6 +566,9 @@ VNA_SHELL_FUNCTION(cmd_pause)
   (void)argc;
   (void)argv;
   pause_sweep();
+#ifdef __DT_LITE__
+  dtl_host_paused(DTL_HOST_HOLD);
+#endif
 }
 
 VNA_SHELL_FUNCTION(cmd_resume)
@@ -555,6 +576,9 @@ VNA_SHELL_FUNCTION(cmd_resume)
   (void)argc;
   (void)argv;
 
+#ifdef __DT_LITE__
+  dtl_host_pause = 0;
+#endif
   // restore frequencies array and cal
   update_frequencies();
   resume_sweep();
@@ -672,6 +696,9 @@ VNA_SHELL_FUNCTION(cmd_freq)
   }
   uint32_t freq = my_atoui(argv[0]);
   pause_sweep();
+#ifdef __DT_LITE__
+  dtl_host_paused(DTL_HOST_HOLD);
+#endif
   set_frequency(freq);
   return;
 }
@@ -1479,6 +1506,14 @@ VNA_SHELL_FUNCTION(cmd_scan)
   if (sweep_ch & (SWEEP_CH0_MEASURE|SWEEP_CH1_MEASURE))
     sweep(false, sweep_ch);
   pause_sweep();
+  // measured[] now holds this scan, not the screen's band: the sweep thread set dt_sweep_fresh
+  // before running this command, and the screens would show the scan as the band's reading (issue #174)
+#ifdef __DT_UI__
+  dt_sweep_fresh = false;
+#endif
+#ifdef __DT_LITE__
+  dtl_host_paused(DTL_HOST_SCAN);
+#endif
   // Output data after if set (faster data receive)
   if (mask) {
     if (mask&SCAN_MASK_BINARY){
@@ -1564,9 +1599,18 @@ update_marker_index(freq_t fstart, freq_t fstop, uint16_t points)
   }
 }
 
+#ifdef __DT_UI__
+// True from a completed sweep until what is swept changes. update_frequencies() also asks for
+// REDRAW_PLOT, so the DT screens use this to tell a new sweep from a frequency change.
+bool dt_sweep_fresh;
+#endif
+
 static void
 update_frequencies(void)
 {
+#ifdef __DT_UI__
+  dt_sweep_fresh = false;              // measured[] no longer matches the frequencies
+#endif
   freq_t start = get_sweep_frequency(ST_START);
   freq_t stop  = get_sweep_frequency(ST_STOP);
   // Settings restored from backup registers or flash may come from a build with more points
@@ -3298,6 +3342,9 @@ static void VNAShell_executeLine(char *line)
   // Execute line
   const VNAShellCommand *scp = VNAShell_parceLine(line);
   if (scp) {
+#ifdef __DT_LITE__
+    dtl_host_command(true);
+#endif
     uint16_t cmd_flag = scp->flags;
     // Skip wait mutex if process UI
     // Not for a command that uses the screen's bus, with DipStick's screens. Stock sets
@@ -3320,6 +3367,9 @@ static void VNAShell_executeLine(char *line)
 //      } while (shell_function);
     } else
       scp->sc_function(shell_nargs - 1, &shell_args[1]);
+#ifdef __DT_LITE__
+    dtl_host_command(false);
+#endif
 //  DEBUG_LOG(10, "ok");
   } else if (**shell_args) // unknown command (not empty), ignore <CR>
     shell_printf("%s?" VNA_SHELL_NEWLINE_STR, shell_args[0]);

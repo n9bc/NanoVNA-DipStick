@@ -31,6 +31,7 @@ typedef uint32_t systime_t;
 #define MS2ST(ms) ((systime_t)(ms))
 #define __DT_ANALYZER__
 #define __DT_UI__
+#define __DT_LITE__          // nanovna.h: 11m in dt_bands[] (the H4 says CB)
 #define __LCD_BRIGHTNESS__
 enum { ST_START, ST_STOP, ST_CENTER, ST_SPAN, ST_CW };
 #define SWEEP_POINTS_MIN 21
@@ -54,6 +55,9 @@ enum { TRC_LOGMAG = 0, TRC_SMITH = 3, TRC_SWR = 6, TRC_R = 9, TRC_X = 10 };
 #define UI_NORMAL 0
 #define OP_LEVER 1
 #define OP_TOUCH 2
+// main.c's sweep_mode: a PC program's `scan` or `freq` clears SWEEP_ENABLE (issue #174)
+#define SWEEP_ENABLE 0x01
+static uint8_t sweep_mode = SWEEP_ENABLE;
 #define EVT_BUTTON_SINGLE_CLICK 0x01
 #define EVT_BUTTON_DOWN_LONG    0x04
 #define EVT_UP   0x10
@@ -122,6 +126,7 @@ static uint8_t fb[320][240][3];   // portrait, as the panel shows it after rotat
 
 static systime_t chVTGetSystemTimeX(void) { return sim_now; }
 static void chThdSleepMilliseconds(int ms) { sim_now += ms; }
+static systime_t chVTTimeElapsedSinceX(systime_t t) { return sim_now - t; }
 static freq_t getFrequency(int i) { return frequency0 + (uint64_t)(frequency1 - frequency0) * i / (sweep_points - 1); }
 static freq_t getFrequencyStep(void) { return (frequency1 - frequency0) / (sweep_points - 1); }
 static freq_t get_sweep_frequency(int t) { return t == ST_CENTER ? frequency0 / 2 + frequency1 / 2 : t == ST_START ? frequency0 : frequency1; }
@@ -147,14 +152,19 @@ static void set_trace_enable(int t, bool e) { trace[t].enabled = e; }
 static void plot_set_measure_mode(int m) { measure_mode = m; }
 static void request_to_redraw(int f) { (void)f; }
 static const properties_t *get_properties(int id) { return slot_used[id] ? &slots[id] : NULL; }
-static void set_sweep_points(int n) { sweep_points = n; }
+// As main.c: a sweep that completed is fresh until update_frequencies() changes what is swept.
+// set_sweep_frequency() and load_properties() always call it, set_sweep_points() when the count changes.
+static bool dt_sweep_fresh;
+static void set_sweep_points(int n) { if (n != sweep_points) dt_sweep_fresh = false; sweep_points = n; }
 static void set_sweep_frequency(int t, freq_t f) {
+  dt_sweep_fresh = false;
   if (t == ST_CW) { frequency0 = frequency1 = f; return; }
   if (t == ST_START) { frequency0 = f; if (frequency1 < f) frequency1 = f; }
   else { frequency1 = f; if (frequency0 > f) frequency0 = f; }
 }
 static int load_properties(int id) {
   const properties_t *p = &slots[id];
+  dt_sweep_fresh = false;
   cal_status = p->_cal_status; cal_frequency0 = p->_cal_frequency0; cal_frequency1 = p->_cal_frequency1;
   cal_sweep_points = p->_cal_sweep_points; frequency0 = p->_frequency0; frequency1 = p->_frequency1; sweep_points = p->_sweep_points;
   current_props._reserved = p->_reserved;
@@ -368,7 +378,8 @@ static void px(int x, int y, pixel_t c) {
   fb[y][x][0] = ((v >> 11) & 31) * 255 / 31; fb[y][x][1] = ((v >> 5) & 63) * 255 / 63; fb[y][x][2] = (v & 31) * 255 / 31;
 }
 static int big_fills;   // clears of a large area: what makes the H's screen blink
-static void lcd_fill(int x, int y, int w, int h) { if (w * h > 20000) big_fills++; for (int r = 0; r < h; r++) for (int c = 0; c < w; c++) px(x + c, y + r, background_color); }
+static int bad_fills;   // fills with no area: on the unit, w * h wraps and lcd_fill draws for minutes
+static void lcd_fill(int x, int y, int w, int h) { if (w <= 0 || h <= 0) bad_fills++; if (w * h > 20000) big_fills++; for (int r = 0; r < h; r++) for (int c = 0; c < w; c++) px(x + c, y + r, background_color); }
 static int lcd_drawchar_size(uint8_t ch, int x, int y, int size) {
   const uint8_t *b = FONT_GET_DATA(ch); int w = FONT_GET_WIDTH(ch);
   for (int r = 0; r < FONT_GET_HEIGHT; r++) for (int c = 0; c < w; c++)
@@ -391,11 +402,17 @@ void dt_at_freq(freq_t f, float *s, float *r, float *x);
 #define __DFU_SOFTWARE_MODE__
 static int dfu_entered;
 static void ui_enter_dfu(void) { dfu_entered++; }
-#include "../../vna_modules/dt_fonts.c"
+#include "../../vna_modules/dtl_fonts.c"
 static long l_decoded;            // pixels l_text decoded (see L_COUNT in dtl_ui.c)
 #define L_COUNT(n) (l_decoded += (n))
 static const char *sim_keys[4];   // the soft key labels as last drawn (see L_KEYS_HOOK in dtl_ui.c)
 #define L_KEYS_HOOK(k) memcpy(sim_keys, (k), sizeof sim_keys)
+static int l_missing; static char l_missing_ch[64];   // characters drawn that a font lacks
+#define L_MISSING(f, c) do { if (l_missing < 63) l_missing_ch[l_missing] = (c); l_missing++; } while (0)
+// main.c's console pause: who paused sweeping, and when Lite starts it again (issue #174)
+#define DTL_HOST_SCAN 1
+#define DTL_HOST_HOLD 2
+#include "../../vna_modules/dtl_host.c"
 #include "../../vna_modules/dtl_ui.c"
 #undef main
 
@@ -403,7 +420,49 @@ static const char *sim_keys[4];   // the soft key labels as last drawn (see L_KE
 // Test driver
 //------------------------------------------------------------------------------
 static int fails, shot_n;
-static void loop_once(void) { sim_sweep(); dt_ui_draw(REDRAW_PLOT); sim_now += 300; }
+// main.c: sweep, then draw. Paused, nothing is swept; a change of what is swept still asks for
+// REDRAW_PLOT (update_frequencies()), which the screens take as "no reading yet"
+static void loop_once(void) {
+  if (sweep_mode & SWEEP_ENABLE) { sim_sweep(); dt_sweep_fresh = true; dt_ui_draw(REDRAW_PLOT); }
+  else {
+    dt_ui_draw(dt_sweep_fresh ? 0 : REDRAW_PLOT);
+    // ui_process() runs dt_ui_input() on every pass, with or without a key: paused, that is
+    // where Lite asks whether the PC program is done with it (a key is act()'s business here)
+    uint16_t op = operation_requested; operation_requested = 0; dt_ui_input(); operation_requested = op;
+  }
+  sim_now += 300;
+}
+static void loop_ms(int ms) { for (systime_t end = sim_now + ms; sim_now < end; ) loop_once(); }
+// main.c's dtl_resume_sweep(): what the console's `resume` does
+void dtl_resume_sweep(void) { dtl_host_pause = 0; dt_sweep_fresh = false; sweep_mode |= SWEEP_ENABLE; }
+// As main.c's cmd_scan: one sweep of the PC program's own frequencies and point count into
+// measured[] (frequency0 and frequency1 are left alone), then sweeping paused. Lite's cmd_scan
+// also marks measured[] as no longer the screen's sweep.
+static void sim_scan(freq_t start, freq_t stop, int points) {
+  sweep_points = points;
+  for (int i = 0; i < points; i++) {
+    double f = points > 1 ? start + (double)(stop - start) * i / (points - 1) : start;
+    double complex g = (cal_status & CALSTAT_APPLY) ? part_gamma(attached, f) : raw_reading(attached, f);
+    measured[0][i][0] = creal(g); measured[0][i][1] = cimag(g);
+  }
+  sweep_mode &= ~SWEEP_ENABLE;
+  dt_sweep_fresh = false;
+  dtl_host_paused(DTL_HOST_SCAN);
+}
+// The console as main.c runs it (VNAShell_executeLine): each command marks the console busy
+// while it runs, and the time it began and ended. A command takes `ms`, the sweep thread
+// running meanwhile.
+#define HOST_CMD(ms, body) do { dtl_host_command(true); body; loop_ms(ms); dtl_host_command(false); } while (0)
+static float sim_data[SWEEP_POINTS_MAX][2];    // what the last `data 0` printed
+static void sim_cmd_scan(freq_t a, freq_t b, int n) { HOST_CMD(300, sim_scan(a, b, n)); }
+static void sim_cmd_data(void) { HOST_CMD(50, memcpy(sim_data, measured[0], sizeof sim_data)); }
+static void sim_cmd_pause(void) { HOST_CMD(10, (sweep_mode &= ~SWEEP_ENABLE, dtl_host_paused(DTL_HOST_HOLD))); }
+static void sim_cmd_freq(freq_t f) { HOST_CMD(10, (sweep_mode &= ~SWEEP_ENABLE, frequency0 = frequency1 = f, dt_sweep_fresh = false, dtl_host_paused(DTL_HOST_HOLD))); }
+static void sim_cmd_resume(void) { HOST_CMD(10, dtl_resume_sweep()); }
+static void sim_cmd_version(void) { HOST_CMD(10, (void)0); }
+// usbcfg.c: the PC closes the port (DTR drops), or USB is unplugged or suspended
+static void sim_port_close(void) { if (dtl_host_pause) dtl_host_gone = true; }
+#define PAUSED() (!(sweep_mode & SWEEP_ENABLE))
 static void shot(const char *name) {
   char path[256]; snprintf(path, sizeof path, "out_lite/%02d_%s.ppm", ++shot_n, name);
   FILE *f = fopen(path, "wb"); fprintf(f, "P6 240 320 255\n"); fwrite(fb, 1, sizeof fb, f); fclose(f);
@@ -432,6 +491,17 @@ static void live_check(const char *name) {
   snprintf(m, sizeof m, "%s: sweep redraw has no full-screen clear", name); expect(m, big_fills == 0);
   memcpy(fb_live, fb, sizeof fb); L.dirty = true; l_render();
   snprintf(m, sizeof m, "%s: sweep redraw matches a full redraw", name); expect(m, memcmp(fb_live, fb, sizeof fb) == 0);
+}
+// Labels in one row of text: runs of ink of one colour, split by gaps over 4 px
+static int ink_runs(int y0, int y1, int yellow) {
+  int runs = 0, gap = 99;
+  for (int x = 0; x < 240; x++) {
+    int ink = 0;
+    for (int y = y0; y < y1; y++) { uint8_t *c = fb[y][x];
+      if (yellow ? (c[0] > 200 && c[1] > 150 && c[2] < 80) : (c[0] > 120 && abs(c[0] - c[1]) < 12 && abs(c[1] - c[2]) < 12)) ink = 1; }
+    if (ink) { if (gap > 4) runs++; gap = 0; } else gap++;
+  }
+  return runs;
 }
 static void screen(const char *name) { lite_overflow = 0; L.dirty = true; l_render(); shot(name); expect(name, lite_overflow == 0); }
 
@@ -558,6 +628,10 @@ int main(int argc, char **argv) {
         attached = PART_LOAD; keyl("MEASURE"); expect(T("...and is caught at the LOAD step"), L.cal_step == 2 && L.cal_warn == 4);
         keyl("REDO"); expect(T("...REDO goes back to OPEN"), L.cal_step == 0 && !L.cal_warn);
       }
+      CALSTART(); attached = PART_LOAD; keyl("MEASURE"); attached = PART_SHORT; keyl("MEASURE");
+      if (L.cal_warn == 4) keyl("IGNORE");           // ignore step-2 warning to test OPEN/LOAD swap at step 3
+      attached = PART_OPEN; keyl("MEASURE");
+      expect(T("swapped OPEN and LOAD caught at LOAD step"), L.cal_step == 2 && L.cal_warn == 4);
       CALSTART(); attached = PART_OPEN; keyl("MEASURE"); attached = PART_LOAD; keyl("MEASURE");
       expect(T("LOAD at the SHORT step caught"), L.cal_warn == 3);
       CALSTART(); attached = PART_OPEN; keyl("MEASURE"); keyl("MEASURE"); expect(T("OPEN left on at the SHORT step caught"), L.cal_warn == 1);
@@ -595,6 +669,12 @@ int main(int argc, char **argv) {
   L.view = LV_BANDS; L.sel = 5; push();
   loop_once(); loop_once();
   expect("20m open", L.view == LV_CHECK && dt_band == 5 && L.have);
+  // One firmware pass: the 20m sweep completes, the band steps up in ui_process(), and draw_all()
+  // runs before any 17m sweep (main.c: sweep, ui_process, draw_all)
+  dt_sweep_fresh = true; l_band_step(1); dt_ui_draw(REDRAW_PLOT);
+  expect("17m shows no result from the 20m sweep", dt_band == 6 && !L.have);
+  loop_once(); expect("17m's own sweep is analysed", L.have);
+  l_band_step(-1); loop_once(); loop_once(); expect("back on 20m", dt_band == 5 && L.have);
   screen("check_20m");
   res[0].fr = 14.19e6; live_check("check"); screen("check_on_target");
   res[0].fr = 13.70e6; live_check("check, dip below band");
@@ -659,13 +739,13 @@ int main(int argc, char **argv) {
     { int ink = 0; for (int y = 198; y < 276; y++) for (int x = 8; x < 48; x++) if (fb[y][x][0] > 100) ink++;
       expect("band names in the table after the first sweeps", ink > 200); }
     printf("   best SWR:");
-    for (int k = 0; k < L_HF_BANDS; k++) printf(" %s %.2f", dt_bands[k].name, l_hf_best(k));
+    for (int k = 0; k < L_HF_BANDS; k++) printf(" %s %.2f", dt_bands[l_row_band(k)].name, l_hf_best(l_row_band(k)));
     printf("\n");
     expect("40m good", l_hf_best(3) < 1.5f);
     expect("20m and 15m under 2", l_hf_best(5) < 2.0f && l_hf_best(7) < 2.0f);
     expect("10m under 2.5", l_hf_best(9) < 2.5f);
     expect("30m and 17m high (no harmonic there)", l_hf_best(4) > 3.0f && l_hf_best(6) > 3.0f);
-    { int nan = 0; for (int k = 0; k < L_HF_BANDS; k++) if (l_hf_best(k) != l_hf_best(k)) nan++;
+    { int nan = 0; for (int k = 0; k < L_HF_BANDS; k++) { float v = l_hf_best(l_row_band(k)); if (v != v) nan++; }
       expect("no band reads NaN (160m and 80m are off the scale here)", nan == 0 && l_hf_best(0) > 10.0f && l_hf_best(1) > 10.0f); }
     screen("hf_overview");
     live_check("hf overview");
@@ -767,12 +847,205 @@ int main(int argc, char **argv) {
   printf("   1 m jumper: Z0 %.2f, VF %.3f\n", L.cx_z0, 2 * l_cx_len_m() / (299792458.0 * L.cx.delay));
   expect("1 m jumper: Z0 within 5% of 50", fabsf(L.cx_z0 - 50) < 2.5f);
   cab_z0 = 50; attached = PART_ANTENNA; keyl("MENU");
+  printf("5e. SWR zones behind the charts\n");
+  {
+    typeof(res[0]) keep = res[0]; int keepn = n_res;
+    n_res = 1; res[0].fr = 7.15e6; res[0].rr = 50; res[0].q = 10;   // a dipole on 40m
+    l_open_band(3); l_go(LV_CHART, 0); loop_once(); loop_once();
+    screen("chart_zones");
+    live_check("chart with zones");
+    // Down one column of the chart: the red shade, then yellow, then green (found by
+    // colour, so it holds whatever the chart's height)
+    { int yr = -1, yy = -1, yg = -1;
+      for (int y = L_BAR_H; y < L_KEYS_Y; y++) {
+        uint8_t *c = fb[y][30];
+        if (yr < 0 && c[0] > 80 && c[1] < 40 && c[2] < 40) yr = y;
+        if (yy < 0 && c[0] > 80 && c[1] > 70 && c[1] < 120 && c[2] < 20) yy = y;
+        if (yg < 0 && c[0] < 20 && c[1] > 70 && c[1] < 120) yg = y;
+      }
+      printf("   zones start at y %d (red), %d (yellow), %d (green)\n", yr, yy, yg);
+      expect("zones: red above 2, yellow 1.5 to 2, green below 1.5", yr >= 0 && yr < yy && yy < yg); }
+    l_go(LV_CHECK, 0); loop_once(); screen("check_zones"); live_check("check with zones");
+    res[0] = keep; n_res = keepn; l_open_band(5);
+  }
+
+  long_push(); L.sel = LM_GEN; screen("menu_gen");
+  printf("5d. SWR Chart zoom out\n");
+  {
+    typeof(res[0]) keep = res[0]; int keepn = n_res;
+    n_res = 1; res[0].fr = 6.70e6; res[0].rr = 60; res[0].q = 12;   // an EFHW cut long: dip below 40m
+    l_open_band(3); l_go(LV_CHART, 0); loop_once(); loop_once();
+    printf("   x1: %.3f-%.3f MHz, flags %02x\n", frequency0 / 1e6, frequency1 / 1e6, L.res.flags);
+    expect("x1: the dip is below the sweep", L.res.flags & 0x01);
+    screen("chart_zoom_x1");
+    keyl(l_zoom_key[L.zoom]); loop_once(); loop_once();
+    printf("   x3: %.3f-%.3f MHz, dip %.3f\n", frequency0 / 1e6, frequency1 / 1e6, L.res.f_dip / 1e6);
+    expect("x3: wider, dip found inside", L.zoom == 1 && frequency0 < 6.5e6 && !(L.res.flags & 0x03) && fabs(L.res.f_dip - 6.70e6) < 30e3);
+    screen("chart_zoom_x3");
+    live_check("chart zoomed");
+    keyl(l_zoom_key[L.zoom]); loop_once(); loop_once();
+    printf("   x9: %.3f-%.3f MHz\n", frequency0 / 1e6, frequency1 / 1e6);
+    expect("x9", L.zoom == 2 && frequency1 - frequency0 > 4.5e6);
+    screen("chart_zoom_x9");
+    keyl("BAND+"); loop_once(); loop_once();
+    printf("   BAND+ at x9: %.3f-%.3f MHz\n", frequency0 / 1e6, frequency1 / 1e6);
+    expect("zoom kept on the next band", L.zoom == 2 && frequency0 < 10.1e6 && frequency1 > 10.15e6 + 400e3);
+    keyl(l_zoom_key[L.zoom]); loop_once();
+    expect("and back to x1", L.zoom == 0 && frequency1 - frequency0 < 200e3);
+    keyl(l_zoom_key[L.zoom]); loop_once(); expect("x3 again", L.zoom == 1);
+    keyl("MENU"); loop_once(); l_open_check(); loop_once();
+    printf("   Antenna Check after leaving a zoomed chart: %.3f-%.3f MHz\n", frequency0 / 1e6, frequency1 / 1e6);
+    expect("leaving the chart drops the zoom: Antenna Check sweeps the band", L.zoom == 0 && frequency1 - frequency0 < 1.2e6);
+    l_go(LV_MENU, LM_CHART); push(); loop_once();
+    expect("and the chart opens at x1", L.view == LV_CHART && L.zoom == 0);
+    // Band labels: start, centre and end in yellow, the sweep's ends in grey
+    { int ly = 50 + 186 + 12, lh = 12;
+      l_open_band(3); L.dirty = true; loop_once();
+      int yl = ink_runs(ly, ly + lh, 1), gl = ink_runs(ly, ly + lh, 0);
+      printf("   40m x1: %d yellow labels, %d grey\n", yl, gl);
+      expect("40m x1: band start, centre, end and both sweep ends", yl == 3 && gl == 2);
+      screen("chart_labels_40m_x1");
+      keyl(l_zoom_key[L.zoom]); loop_once(); loop_once(); L.dirty = true; loop_once();
+      yl = ink_runs(ly, ly + lh, 1); gl = ink_runs(ly, ly + lh, 0);
+      printf("   40m x3: %d yellow, %d grey\n", yl, gl);
+      expect("40m x3: the band is 36 px wide, so its centre only, and the sweep ends", yl == 1 && gl == 2);
+      screen("chart_labels_40m_x3");
+      keyl(l_zoom_key[L.zoom]); loop_once(); loop_once(); L.dirty = true; loop_once();
+      yl = ink_runs(ly, ly + lh, 1); gl = ink_runs(ly, ly + lh, 0);
+      printf("   40m x9: %d yellow, %d grey\n", yl, gl);
+      expect("40m x9: the narrow band gets its centre only, and nothing overlaps", yl == 1 && gl == 2);
+      screen("chart_labels_40m_x9");
+      keyl(l_zoom_key[L.zoom]); loop_once();
+      l_open_band(4); L.dirty = true; loop_once();
+      printf("   30m: %.4f-%.4f\n", frequency0 / 1e6, frequency1 / 1e6);
+      yl = ink_runs(ly, ly + lh, 1);
+      gl = ink_runs(ly, ly + lh, 0);
+      expect("30m (50 kHz): three decimals, all three band labels and the sweep ends", yl == 3 && gl == 2);
+      screen("chart_labels_30m");
+      int dip = 0; for (int y = ly + lh + 1; y < L_KEYS_Y; y++) for (int x = 60; x < 180; x++) if (fb[y][x][0] > 200 && fb[y][x][2] > 200) dip++;
+      expect("the dip line sits under the labels, above the keys", dip > 20); }
+    // The same band labels under Antenna Check's chart
+    { int ly = 188 + 62 + 12, lh = 12;
+      res[0].fr = 7.10e6; l_open_band(3); l_go(LV_CHECK, 0); loop_once(); loop_once();
+      int yl = ink_runs(ly, ly + lh, 1), gl = ink_runs(ly, ly + lh, 0);
+      printf("   Antenna Check 40m: %d yellow labels, %d grey\n", yl, gl);
+      expect("Antenna Check: band start, centre, end and both sweep ends", yl == 3 && gl == 2);
+      screen("check_labels_40m");
+      live_check("check with band labels");
+      l_open_band(4); l_go(LV_CHECK, 0); loop_once(); loop_once();
+      expect("Antenna Check 30m: all five", ink_runs(ly, ly + lh, 1) == 3 && ink_runs(ly, ly + lh, 0) == 2);
+      screen("check_labels_30m"); }
+    res[0] = keep; n_res = keepn; l_open_band(5);
+  }
+
+  printf("5c. Trim length by antenna type\n");
+  {
+    uint8_t keepf = L_CFG_FLAGS; typeof(res[0]) keep = res[0]; int keepn = n_res;
+    char b[32], sb[48];
+    L_CFG_FLAGS &= (uint8_t)~(0x88 | L_FLAG_METRES); L_CFG_BAND &= (uint8_t)~0x40;   // feet, no type
+    expect("default type: percent only", L_ANT_TYPE == 0 && !strcmp(l_menu_value(LM_ANT), "% only"));
+    n_res = 1; res[0].fr = 7.05e6; res[0].rr = 55; res[0].q = 12;
+    l_open_band(3); l_go(LV_CHECK, 0); loop_once(); loop_once();
+    freq_t tg = dt_target_freq;
+    printf("   40m target %.3f MHz, dip %.4f MHz\n", tg / 1e6, L.res.f_dip / 1e6);
+    l_advice(b, sizeof b, sb, sizeof sb, tg, true);
+    expect("no type: the percent, as before", !strcmp(b, "SHORTEN 1.4%") && !sb[0]);
+    float m = l_trim_m(1, 1, L.res.f_dip, tg);
+    printf("   dipole leg change %.4f m\n", m);
+    expect("dipole: about 14 cm to cut from each leg", m > 0.13f && m < 0.155f);
+    long_push(); L.sel = LM_SET; push(); L.sel = SX(LM_ANT); push();
+    expect("Antenna type -> dipole, saved", L_ANT_TYPE == 1 && !strcmp(l_menu_value(LM_ANT), "dipole"));
+    l_open_check(); loop_once();
+    l_advice(b, sizeof b, sb, sizeof sb, tg, true); printf("   dipole: \"%s\" / \"%s\"\n", b, sb);
+    expect("dipole, feet: SHORTEN 5.6 in, each leg", !strcmp(b, "SHORTEN 5.6 in") && !strcmp(sb, "each leg, 1.4%"));
+    screen("check_trim_dipole");
+    live_check("check with a trim length");
+    L_CFG_FLAGS |= L_FLAG_METRES;
+    l_advice(b, sizeof b, sb, sizeof sb, tg, true); printf("   dipole, metres: \"%s\"\n", b);
+    expect("dipole, metres: SHORTEN 14 cm", !strcmp(b, "SHORTEN 14 cm"));
+    res[0].fr = 7.25e6; loop_once();
+    l_advice(b, sizeof b, sb, sizeof sb, tg, true); printf("   dip above: \"%s\"\n", b);
+    expect("dip above the target: LENGTHEN", !strncmp(b, "LENGTHEN ", 9) && strstr(b, " cm"));
+    // The dip at the low end of the sweep (6.85 MHz on 40m): one sweep finds it at the
+    // first point, the next at the second. The advice must not change between them.
+    { char b0[32], s0[40]; int same = 1;
+      L_CFG_FLAGS &= (uint8_t)~L_FLAG_METRES;
+      for (int k = 0; k < 4; k++) {
+        res[0].fr = k & 1 ? 6.856e6 : 6.80e6; loop_once();
+        l_advice(b, sizeof b, sb, sizeof sb, tg, true);
+        printf("   dip %s the edge (flags %02x): \"%s\" / \"%s\"\n", k & 1 ? "next to" : "past", L.res.flags, b, sb);
+        if (k && (strcmp(b, b0) || strcmp(sb, s0))) same = 0;
+        strcpy(b0, b); strcpy(s0, sb);
+      }
+      expect("dip at the sweep edge: an amount, the same every sweep", same && !strncmp(b, "SHORTEN ", 8) && strstr(b, " in"));
+      expect("and says it is the least", !strcmp(sb, "or more: the dip is below the sweep."));
+      L_CFG_FLAGS |= L_FLAG_METRES; }
+    res[0].fr = 7.152e6; loop_once();
+    l_advice(b, sizeof b, sb, sizeof sb, tg, true);
+    expect("within 0.3%: ON TARGET", !strcmp(b, "ON TARGET"));
+    res[0].fr = 7.05e6; loop_once();
+    long_push(); L.sel = LM_SET; push(); L.sel = SX(LM_ANT); push(); l_open_check(); loop_once();
+    l_advice(b, sizeof b, sb, sizeof sb, tg, true); printf("   vertical: \"%s\" / \"%s\"\n", b, sb);
+    expect("1/4 vertical: the radiator, 14 cm", L_ANT_TYPE == 2 && !strcmp(b, "SHORTEN 14 cm") && !strcmp(sb, "the radiator, 1.4%"));
+    // An 80m EFHW checked on 40m: the wire is 2 half waves there, so twice the change
+    long_push(); L.sel = LM_SET; push(); L.sel = SX(LM_ANT); push(); l_open_check(); loop_once();
+    l_advice(b, sizeof b, sb, sizeof sb, tg, true); printf("   EFHW 80m on 40m: \"%s\" / \"%s\"\n", b, sb);
+    expect("EFHW 80m on 40m: 2 half waves, 4 times a quarter wave", L_ANT_TYPE == 3 && !strcmp(l_menu_value(LM_ANT), "EFHW 80m") &&
+           !strcmp(b, "SHORTEN 57 cm") && !strcmp(sb, "the wire, 2 half waves, 1.4%"));
+    // A 40m EFHW on 40m: its lowest band, 1 half wave
+    long_push(); L.sel = LM_SET; push(); L.sel = SX(LM_ANT); push(); l_open_check(); loop_once();
+    l_advice(b, sizeof b, sb, sizeof sb, tg, true); printf("   EFHW 40m on 40m: \"%s\" / \"%s\"\n", b, sb);
+    expect("EFHW 40m on 40m: 1 half wave, twice a quarter wave", L_ANT_TYPE == 4 && !strcmp(b, "SHORTEN 28 cm") && !strcmp(sb, "the wire, 1.4%"));
+    screen("check_trim_efhw");
+    // The same 40m wire on 20m: 2 half waves, so a 1.4% dip error is twice the length
+    res[0].fr = 14.05e6; l_open_band(5); l_go(LV_CHECK, 0); loop_once(); loop_once();
+    freq_t tg2 = dt_target_freq; l_advice(b, sizeof b, sb, sizeof sb, tg2, true);
+    printf("   40m EFHW on 20m (target %.3f, dip %.3f): \"%s\" / \"%s\"\n", tg2 / 1e6, L.res.f_dip / 1e6, b, sb);
+    { float want = 2 * 143e6f * (1 / (float)L.res.f_dip - 1 / (float)tg2) * 100;   // cm
+      char w[16]; plot_printf(w, sizeof w, "%.0f cm", want);
+      L_CFG_FLAGS |= L_FLAG_METRES; l_advice(b, sizeof b, sb, sizeof sb, tg2, true);
+      expect("40m EFHW on 20m: 2 half waves, twice the length of its 40m figure", strstr(sb, "the wire, 2 half waves") && !strncmp(b + 8, w, strlen(w)));
+      L_CFG_FLAGS &= (uint8_t)~L_FLAG_METRES; }
+    screen("check_trim_efhw_20m");
+    // And on 30m, not a harmonic of a 40m wire: the percent, and why no length
+    res[0].fr = 10.09e6; l_open_band(4); l_go(LV_CHECK, 0); loop_once(); loop_once();
+    freq_t tg3 = dt_target_freq; l_advice(b, sizeof b, sb, sizeof sb, tg3, true);
+    printf("   40m EFHW on 30m: \"%s\" / \"%s\"\n", b, sb);
+    expect("40m EFHW on 30m: percent only, and says why", !strncmp(b, "SHORTEN ", 8) && strchr(b, '%') && !strcmp(sb, "No length: this band is not a harmonic."));
+    screen("check_trim_efhw_30m");
+    // 15m and 10m on the 40m wire are 3 and 4 half waves; 17m and 12m are not harmonics
+    expect("40m wire: 40m 1, 20m 2, 15m 3, 10m 4 half waves",
+           l_efhw_n(4, 7150000) == 1 && l_efhw_n(4, 14175000) == 2 && l_efhw_n(4, 21225000) == 3 && l_efhw_n(4, 28850000) == 4);
+    expect("40m wire: 30m, 17m and 12m are not harmonics", !l_efhw_n(4, 10125000) && !l_efhw_n(4, 18118000) && !l_efhw_n(4, 24940000));
+    expect("80m wire: 40m 2, 20m 4, 10m 8", l_efhw_n(3, 7150000) == 2 && l_efhw_n(3, 14175000) == 4 && l_efhw_n(3, 28850000) == 8);
+    expect("20m wire: 20m 1, 10m 2, 40m not", l_efhw_n(5, 14175000) == 1 && l_efhw_n(5, 28850000) == 2 && !l_efhw_n(5, 7150000));
+    // All six types stored in the 3 bits, FLAGS 0x40 and the other settings untouched
+    { uint8_t f0 = L_CFG_FLAGS, b0 = L_CFG_BAND, ok = 1; L_CFG_FLAGS |= 0x40; L_CFG_BAND |= L_BAND_PWR_MENU; L_CFG_FLAGS |= L_FLAG_JOG_REV;
+      uint8_t f1 = L_CFG_FLAGS & ~0x88, b1 = L_CFG_BAND & ~0x40;
+      int t0 = L_ANT_TYPE;
+      for (int k = 0; k < L_ANT_N; k++) { long_push(); L.sel = LM_SET; push(); L.sel = SX(LM_ANT); push(); if ((int)L_ANT_TYPE != (t0 + k + 1) % L_ANT_N) ok = 0; }
+      expect("six types cycle through the 3 bits and wrap", ok && (int)L_ANT_TYPE == t0);
+      expect("the other settings, and FLAGS 0x40, are untouched by it", (L_CFG_FLAGS & ~0x88) == f1 && (L_CFG_BAND & ~0x40) == b1);
+      L_CFG_FLAGS = f0; L_CFG_BAND = b0; }
+    L_CFG_FLAGS &= (uint8_t)~0x88; L_CFG_BAND &= (uint8_t)~0x40; expect("and back to percent only", L_ANT_TYPE == 0);
+    // Lengths in both units, and the longest lines fit the screen
+    { L_CFG_FLAGS &= (uint8_t)~L_FLAG_METRES; l_fmt_len(b, sizeof b, 0.05f);  expect("5 cm -> 2.0 in", !strcmp(b, "2.0 in"));
+      l_fmt_len(b, sizeof b, 2.0f);  expect("2 m -> 6.6 ft", !strcmp(b, "6.6 ft"));
+      L_CFG_FLAGS |= L_FLAG_METRES; l_fmt_len(b, sizeof b, 0.05f); expect("5 cm -> 5.0 cm", !strcmp(b, "5.0 cm"));
+      l_fmt_len(b, sizeof b, 1.234f); expect("1.234 m -> 1.23 m", !strcmp(b, "1.23 m"));
+      int wide = 0; for (int t = 1; t < L_ANT_N; t++) { plot_printf(sb, sizeof sb, "%s, 8 half waves, 99.9%%", l_ant_what[t]); if (l_width_f(&dt_font_smallb, sb) > L_W - 16) wide++; }
+      if (l_width_f(&dt_font_smallb, "No length: this band is not a harmonic.") > L_W - 16) wide++;
+      if (l_width_f(&dt_font_big, "LENGTHEN 99.9 ft") > L_W - 16) wide++;
+      expect("advice lines fit the screen", wide == 0); }
+    L_CFG_FLAGS = keepf; res[0] = keep; n_res = keepn;
+    l_open_band(5);
+  }
   printf("6. Menu, About, easter egg\n");
   { // UP/DOWN keys page through a list; the jog moves one row
     __typeof__(L) saved = L;
     l_go(LV_BANDS, 0); loop_once();
     int pages = (DT_BAND_COUNT + L_ROWS - 1) / L_ROWS;
-    expect("the band list is longer than a page", DT_BAND_COUNT > L_ROWS);
+    expect("the band list is longer than two pages, so it pages", DT_BAND_COUNT > 2 * L_ROWS);
     keyl("DOWN"); expect("DOWN: next page, its first row", L.sel == L_ROWS && L.top == L_ROWS && L.view == LV_BANDS);
     for (int i = 1; i < pages; i++) keyl("DOWN");
     expect("DOWN on the last page wraps to the first", L.sel == 0 && L.top == 0);
@@ -785,6 +1058,16 @@ int main(int argc, char **argv) {
     long_push(); L.sel = LM_CAL; push(); expect("calibrate list open", L.view == LV_CAL_SETUP);
     keyl("DOWN"); expect("a list that fits on one page: DOWN still moves one row", L.sel == 1);
     keyl("UP"); expect("and UP one row", L.sel == 0);
+    // a list only a row or two over a page (Smith main menu, Settings) steps by row, as the jog does
+    l_go(LV_MENU, 0); loop_once();
+    keyl("DOWN"); expect("main menu: DOWN is the next row", L.sel == 1 && L.top == 0);
+    keyl("UP"); expect("main menu: UP is the row above", L.sel == 0);
+    keyl("UP"); expect("main menu: UP from the first row wraps to the last", L.sel == LM_MAIN_N - 1);
+    l_go(LV_SETTINGS, 0); loop_once();
+    expect("Settings is over a page but under two", LM_SET_N > 0 && LM_SET_N <= 2 * L_ROWS);
+    keyl("DOWN"); expect("Settings: DOWN is the next row", L.sel == 1 && L.top == 0);
+    for (int i = 1; i < L_ROWS; i++) keyl("DOWN");
+    expect("Settings: the page follows the row", L.sel == L_ROWS && (LM_SET_N <= L_ROWS || L.top > 0));
     l_go(LV_BANDS, L_ROWS + 3); loop_once();
     expect("opening a list on a row: the page UP/DOWN would show", L.top == L_ROWS && L.sel == L_ROWS + 3);
     L = saved;
@@ -1123,12 +1406,12 @@ int main(int argc, char **argv) {
       choke_r = cr[i]; loop_once(); loop_once();
       double worst = 0;
       for (int b = 0; b < L_HF_BANDS; b++) {
-        double real = -20 * log10(cabs(100 / (100 + choke_z(dt_band_center(b))))), got = -10 * log10(L.ch_now[b] / L.ch_ref[b]);
+        double real = -20 * log10(cabs(100 / (100 + choke_z(dt_band_center(l_row_band(b)))))), got = -10 * log10(L.ch_now[b] / L.ch_ref[b]);
         // the unit's own leakage: larger errors where it is close to what the choke lets through
-        double leak = 0.01 * pow(dt_band_center(b) / 28.6e6, 1.4) / 0.77 * pow(10, real / 20), allow = 0.7 + 20 * log10(1 + leak);
+        double leak = 0.01 * pow(dt_band_center(l_row_band(b)) / 28.6e6, 1.4) / 0.77 * pow(10, real / 20), allow = 0.7 + 20 * log10(1 + leak);
         if (leak < 0.9 && -20 * log10(1 - leak) + 0.7 > allow) allow = -20 * log10(1 - leak) + 0.7;
         if (fabs(got - real) / allow > worst) worst = fabs(got - real) / allow;
-        if (b == 0 || b == 3 || b == 9) printf("    %4.0f ohm choke, %-4s really %.1f dB, read %.1f\n", cr[i], dt_bands[b].name, real, got);
+        if (b == 0 || b == 3 || b == 9) printf("    %4.0f ohm choke, %-4s really %.1f dB, read %.1f\n", cr[i], dt_bands[l_row_band(b)].name, real, got);
       }
       char m[80]; snprintf(m, sizeof m, "a %.0f ohm choke reads right on every band, within the unit's leakage", cr[i]); expect(m, worst <= 1);
       snprintf(m, sizeof m, "choke_%.0f", cr[i]); screen(m);
@@ -1142,6 +1425,217 @@ int main(int argc, char **argv) {
     keyl("MENU"); expect("MENU: the menu, on Choke Test, the band and its calibration back", L.view == LV_MENU && L.sel == LM_CHOKE && dt_band == band && cal_status == cs && cs);
     l_go(LV_MENU, 0);
   }
+  printf("14. A PC program's scan pauses sweeping: a key on the unit starts it again (issue #174)\n");
+  {
+    attached = PART_LOAD;                            // a reading that is not "No load" (SWR near 1)
+    l_go(LV_MENU, 0); L.sel = LM_CHECK; push(); loop_once(); loop_once();
+    expect("Antenna Check is live before the scan", L.view == LV_CHECK && L.have);
+    int band = dt_band, pts = sweep_points; float swr0 = L.res.swr;
+    sim_cmd_scan(143100000, 143100000, 21);              // the command in issue #174
+    for (int i = 0; i < 3; i++) loop_once();
+    expect("with no key, within DTL_HOST_IDLE_MS, sweeping stays paused (a PC program keeps its pause)", !(sweep_mode & SWEEP_ENABLE));
+    keyl("BAND+"); keyl("BAND-"); for (int i = 0; i < 3; i++) loop_once();
+    expect("Antenna Check: a key starts sweeping again", (sweep_mode & SWEEP_ENABLE) != 0);
+    expect("Antenna Check: its band is swept again, at its own point count", dt_band == band && sweep_points == pts && L.have);
+    expect("Antenna Check reads the LOAD before the scan", swr0 < 1.5f);
+    expect("Antenna Check: it reads as before the scan", fabsf(L.res.swr - swr0) < 0.05f);
+    // The same in Tune Mode, after a scan of 3 points (as the VNA Air sends, issue #56)
+    long_push(); L.sel = LM_TUNE; push(); loop_once(); loop_once();
+    float t0 = L.tune_swr; freq_t tf = L.tune_f;
+    sim_cmd_scan(1000000, 2000000, 3);
+    for (int i = 0; i < 3; i++) loop_once();
+    keyl("+"); keyl("-"); for (int i = 0; i < 3; i++) loop_once();
+    expect("Tune Mode: a key starts sweeping again at the tune frequency",
+           (sweep_mode & SWEEP_ENABLE) && L.tune_f == tf && frequency0 == tf && frequency1 == tf && sweep_points == SWEEP_POINTS_MIN);
+    expect("Tune Mode: it reads as before the scan", fabsf(L.tune_swr - t0) < 0.05f);
+#ifdef DT_LITE_SMITH
+    long_push(); L.sel = LM_SMITH; push(); loop_once(); loop_once();
+    sim_cmd_scan(143100000, 143100000, 21);
+    for (int i = 0; i < 3; i++) loop_once();
+    jog(1); for (int i = 0; i < 3; i++) loop_once();
+    expect("Smith chart: the jog starts sweeping again on its band", (sweep_mode & SWEEP_ENABLE) && sweep_points == pts && L.have);
+#endif
+    attached = PART_ANTENNA; l_go(LV_MENU, 0);
+  }
+  printf("15. Lite starts sweeping again by itself once the PC program is done with it (issue #174)\n");
+  {
+    attached = PART_LOAD;
+    l_go(LV_MENU, 0); L.sel = LM_CHECK; push(); loop_once(); loop_once();
+    int band = dt_band, pts = sweep_points; float swr0 = L.res.swr;
+    // a: `scan`, then nothing: sweeping starts again after DTL_HOST_IDLE_MS, on the screen's band
+    sim_cmd_scan(143100000, 143100000, 21);
+    loop_ms(DTL_HOST_IDLE_MS - 1000);
+    expect("scan: paused while the console was idle for less than DTL_HOST_IDLE_MS", PAUSED() && !L.have);
+    loop_ms(1500);
+    expect("scan: sweeping starts again by itself once the console has been idle DTL_HOST_IDLE_MS", !PAUSED() && dtl_host_pause == 0);
+    loop_once();
+    expect("scan: Antenna Check sweeps its band again, at its own point count, and reads as before",
+           dt_band == band && sweep_points == pts && L.have && fabsf(L.res.swr - swr0) < 0.05f);
+    // b: NanoVNA-Saver: `scan` (or `scan ... 0b001`), then `frequencies`, `data 0`, `data 1`, sweep
+    // after sweep, a command every few hundred ms. The pause holds throughout and every `data`
+    // still prints the scan's points, never Lite's band; only after the last one does Lite sweep.
+    attached = PART_ANTENNA;                       // reads differently at the scan's and the band's frequencies
+    int held = 1, same = 1;
+    for (int sweep = 0; sweep < 8; sweep++) {
+      sim_cmd_scan(7000000, 7300000, 11);
+      float want[SWEEP_POINTS_MAX][2]; memcpy(want, measured[0], sizeof want);
+      loop_ms(200); sim_cmd_version();             // `frequencies`
+      loop_ms(200); sim_cmd_data(); same &= !memcmp(sim_data, want, 11 * sizeof want[0]);
+      loop_ms(200); sim_cmd_data(); same &= !memcmp(sim_data, want, 11 * sizeof want[0]);
+      held &= PAUSED() && sweep_points == 11;
+      loop_ms(1500);                               // Saver draws, then the next sweep
+      held &= PAUSED();
+    }
+    expect("Saver-style host: the pause holds for 8 sweeps of scan, frequencies, data 0, data 1", held);
+    expect("Saver-style host: every data read prints the scan's points", same);
+    attached = PART_LOAD;
+    loop_ms(DTL_HOST_IDLE_MS + 500);
+    expect("Saver-style host: once it stops, Lite sweeps its band again", !PAUSED() && dt_band == band && sweep_points == pts && L.have);
+    // c: a command that takes longer than DTL_HOST_IDLE_MS (a long `scan`) does not lose the pause
+    sim_cmd_scan(143100000, 143100000, 21);
+    HOST_CMD(DTL_HOST_IDLE_MS + 3000, (void)0);
+    expect("a command longer than DTL_HOST_IDLE_MS keeps the pause while it runs", PAUSED());
+    loop_ms(DTL_HOST_IDLE_MS + 500);
+    expect("... and Lite sweeps again DTL_HOST_IDLE_MS after it ended", !PAUSED());
+    // d: an explicit `pause` holds, however long, until `resume`
+    sim_cmd_pause();
+    loop_ms(60000);
+    expect("pause: still paused after 60 s with no command", PAUSED() && dtl_host_pause == DTL_HOST_HOLD);
+    sim_cmd_scan(143100000, 143100000, 21);        // a `scan` while paused keeps the pause
+    loop_ms(DTL_HOST_IDLE_MS * 3);
+    expect("pause, then scan: the pause still holds", PAUSED() && dtl_host_pause == DTL_HOST_HOLD);
+    sim_cmd_resume(); loop_once();
+    expect("pause ... resume: sweeping again, Lite's band read", !PAUSED() && dtl_host_pause == 0 && L.have);
+    // e: `pause` or `freq`, then the PC lets go of the port: Lite sweeps again
+    sim_cmd_pause(); loop_ms(10000);
+    sim_port_close(); loop_once(); loop_once();
+    expect("pause, then the port closed: Lite sweeps its band again", !PAUSED() && dt_band == band && sweep_points == pts && L.have);
+    sim_cmd_freq(10000000); loop_ms(30000);
+    expect("freq: the CW frequency holds while the port is open", PAUSED() && frequency0 == 10000000);
+    sim_port_close(); loop_once(); loop_once();
+    expect("freq, then the port closed: Lite sweeps its band again", !PAUSED() && dt_band == band && sweep_points == pts && L.have);
+    sim_cmd_scan(143100000, 143100000, 21); sim_port_close(); loop_once();
+    expect("scan, then the port closed: Lite sweeps again without waiting", !PAUSED());
+    // f: a port closed while Lite was sweeping does not end a later pause
+    sim_port_close(); dtl_host_gone = true;        // (as if it raced a pause)
+    sim_cmd_pause(); loop_ms(10000);
+    expect("a port closed before the pause does not end it", PAUSED());
+    sim_cmd_resume(); loop_once();
+    attached = PART_ANTENNA; l_go(LV_MENU, 0);
+  }
+  printf("16. 11m\n");
+  {
+    int keep = dt_band; attached = PART_ANTENNA;
+    typeof(res[0]) kr = res[0]; int kn = n_res;
+    int seen = 0, inv = 1; for (int i = 0; i < DT_BAND_COUNT; i++) { seen |= 1 << l_row_band(i); inv &= l_band_row(l_row_band(i)) == i; }
+    expect("the band list has every band once, and rows and bands agree both ways", seen == (1 << DT_BAND_COUNT) - 1 && inv);
+    expect("11m is listed between 12m and 10m", !strcmp(l_band_label(8), "12m") && !strcmp(l_band_label(9), "11m") && !strcmp(l_band_label(10), "10m"));
+    expect("and covers 26.965 to 27.405 MHz", dt_band_lo(L_BAND_11M) == 26965000 && dt_band_hi(L_BAND_11M) == 27405000);
+    l_go(LV_BANDS, 9); screen("bands_11m"); push(); loop_once(); loop_once();
+    expect("opening its row opens it, with the HF ALL calibration", L.view == LV_CHECK && dt_band == L_BAND_11M && l_cal_ok());
+    expect("it is saved by its old number", (L_CFG_BAND & 0x1F) == L_BAND_11M + 1);
+    keyl("BAND+"); expect("BAND+ from 11m: 10m", dt_band == 9);
+    keyl("BAND-"); keyl("BAND-"); expect("BAND- twice: 12m", dt_band == 8);
+    l_open_band(22); keyl("BAND+"); expect("GMRS/FRS, BAND+: ADS-B 978, with no second 11m", dt_band == 24);
+    expect("a frequency in 11m, in HF Overview, is 11m", l_hf_band_at(27185000) == L_BAND_11M && l_hf_band_at(28400000) == 9 && l_hf_band_at(24940000) == 8);
+    n_res = 1; res[0].fr = 26.5e6; res[0].rr = 50; res[0].q = 10;
+    uint8_t fl = L_CFG_FLAGS, bd = L_CFG_BAND;
+    L_CFG_FLAGS = (uint8_t)((L_CFG_FLAGS & ~(0x88 | L_FLAG_METRES)) | 0x08); L_CFG_BAND &= ~0x40;       // a dipole, in inches
+    l_open_band(L_BAND_11M); l_go(LV_CHECK, 0); loop_once(); loop_once(); screen("check_11m");
+    printf("   dip %.3f, target %.3f\n", L.res.f_dip / 1e6, dt_target_freq / 1e6);
+    l_go(LV_CHART, 0); loop_once(); keyl(l_zoom_key[0]); loop_once(); loop_once(); screen("chart_11m_x3");
+    expect("11m chart at x3 finds the dip below the band", !(L.res.flags & 3) && fabs(L.res.f_dip - 26.5e6) < 50e3);
+    L_CFG_FLAGS = fl; L_CFG_BAND = bd; res[0] = kr; n_res = kn; l_open_band(keep); l_go(LV_MENU, 0);
+  }
+  printf("17. A PC program's sweep or scan, then back on the unit (review of the fork features)\n");
+  {
+    int keep = dt_band; attached = PART_ANTENNA;
+    typeof(res[0]) kr = res[0]; int kn = n_res;
+    n_res = 1; res[0].fr = 7.1e6; res[0].rr = 50; res[0].q = 10;
+    // A sweep far from the band on screen: the band's bar under the chart has no width there
+    l_open_band(11); l_go(LV_CHECK, 0); loop_once();
+    bad_fills = 0;
+    set_sweep_frequency(ST_START, 7000000); set_sweep_frequency(ST_STOP, 7300000); dt_ui_draw(REDRAW_PLOT);
+    expect("2m on screen, the PC sweeps 7-7.3 MHz: nothing drawn with no width (on the unit, a frozen screen)", bad_fills == 0);
+    l_open_band(3); l_go(LV_CHART, 0); loop_once();
+    bad_fills = 0;
+    set_sweep_frequency(ST_STOP, 148000000); set_sweep_frequency(ST_START, 144000000); dt_ui_draw(REDRAW_PLOT);
+    expect("40m chart, the PC sweeps 144-148 MHz: nothing drawn with no width", bad_fills == 0);
+    // Each screen sweeps what it swept before the PC's scan of 21 points
+#define AFTER_SCAN() do { sim_cmd_scan(143100000, 143100000, 21); loop_ms(DTL_HOST_IDLE_MS + 1000); loop_once(); } while (0)
+    l_open_band(3); l_go(LV_CHART, 0); loop_once(); keyl(l_zoom_key[0]); loop_once();
+    freq_t z0 = frequency0, z1 = frequency1; int zs = L.zoom;
+    AFTER_SCAN();
+    expect("zoomed SWR Chart: the same zoomed sweep, and its key still right", zs && L.zoom == zs && frequency0 == z0 && frequency1 == z1 && sweep_points == SWEEP_POINTS_MAX && !strcmp(sim_keys[3], l_zoom_key[L.zoom]));
+    L.zoom = 0; l_open_band(3); l_go(LV_CHECK, 0); loop_once();
+    dt_target_freq = 7050000; L.dirty = true; loop_once();
+    AFTER_SCAN();
+    expect("Antenna Check: a typed TARGET is kept", dt_band == 3 && dt_target_freq == 7050000 && sweep_points == SWEEP_POINTS_MAX);
+    l_go(LV_MENU, 0); l_hf_open(); loop_once(); loop_once();
+    float h0 = l_hf_best(3);
+    AFTER_SCAN(); loop_once();
+    expect("HF Overview: all 101 points of its HF sweep again, and 40m reads as before",
+           L.view == LV_HF && sweep_points == SWEEP_POINTS_MAX && frequency0 == L_HF_LO && frequency1 == L_HF_HI && fabsf(l_hf_best(3) - h0) < 0.05f);
+    l_back();
+    thru = THRU_JOINED; l_choke_open(); keyl("MEASURE"); loop_once();
+    freq_t c0 = frequency0, c1 = frequency1;
+    AFTER_SCAN();
+    expect("Choke Test: its 101 points over HF again, with no calibration", sweep_points == SWEEP_POINTS_MAX && frequency0 == c0 && frequency1 == c1 && !(cal_status & CALSTAT_APPLY));
+    l_back(); thru = THRU_NONE;
+    attached = PART_OPEN; l_cal_begin(0); keyl("MEASURE");
+    AFTER_SCAN();
+    expect("calibrating, a scan after OPEN: it starts again at OPEN, on the range's 101 points",
+           L.view == LV_CAL_STEP && L.cal_step == 0 && sweep_points == SWEEP_POINTS_MAX && frequency0 == l_cal_ranges[0].lo && frequency1 == l_cal_ranges[0].hi);
+    // Paused by a PC program after OPEN: the press that starts sweeping again doesn't measure
+    attached = PART_OPEN; keyl("MEASURE"); sim_cmd_pause();
+    attached = PART_SHORT; keyl("MEASURE");
+    expect("calibrating, paused after OPEN: MEASURE only starts sweeping again, back at OPEN (the SHORT not taken as it)",
+           (sweep_mode & SWEEP_ENABLE) && L.view == LV_CAL_STEP && L.cal_step == 0 && !L.cal_warn);
+    attached = PART_OPEN; keyl("MEASURE");
+    expect("...then OPEN measures as usual", L.cal_step == 1 && !L.cal_warn);
+    l_go(LV_MENU, 0); attached = PART_ANTENNA;
+    bool u1 = slot_used[1]; slot_used[1] = 0;
+    l_open_band(11); l_go(LV_CHECK, 0); loop_once();
+    AFTER_SCAN();
+    expect("a band with no calibration: 101 points again", dt_band == 11 && sweep_points == SWEEP_POINTS_MAX);
+    slot_used[1] = u1;
+#undef AFTER_SCAN
+    // Tune Mode steps redraw in place, with no blink
+    l_open_band(3); l_tune_open(); loop_once(); loop_once();
+    l_move(1); big_fills = 0; dt_ui_draw(REDRAW_PLOT);      // one firmware pass: the step, then the draw, before its sweep
+    expect("Tune Mode: a step redraws in place (no full-screen clear)", big_fills == 0);
+    slot_used[0] = 0; slot_used[1] = 0; l_tune_apply(); loop_once(); screen("tune_nocal");
+    expect("Tune Mode with no calibration there: raw readings", !l_cal_ok());
+    slot_used[0] = 1; slot_used[1] = u1; l_go(LV_MENU, 0);
+    // End-fed lengths only on the bands where the wire is a whole number of half waves
+    expect("an EFHW for 80m works on 40m, 20m, 17m, 15m, 12m and 10m",
+           l_efhw_n(3, 7150000) == 2 && l_efhw_n(3, 14175000) == 4 && l_efhw_n(3, 18118000) == 5 && l_efhw_n(3, 21225000) == 6 && l_efhw_n(3, 24940000) == 7 && l_efhw_n(3, 28850000) == 8);
+    expect("...but not on 30m, 11m or 2m", !l_efhw_n(3, 10125000) && !l_efhw_n(3, 27185000) && !l_efhw_n(3, 146000000));
+    expect("...and on all of 80m", l_efhw_n(3, 3500000) == 1 && l_efhw_n(3, 4000000) == 1);
+    expect("an EFHW for 40m: not on 60m; for 20m: 10m", !l_efhw_n(4, 5357000) && l_efhw_n(5, 28850000) == 2);
+    // The dip below the sweep, TARGET at its start: the wire is too long
+    uint8_t fl = L_CFG_FLAGS, bd = L_CFG_BAND;
+    L_CFG_FLAGS = (uint8_t)((L_CFG_FLAGS & ~0x88) | 0x08); L_CFG_BAND &= ~0x40;       // a dipole
+    res[0].fr = 6.0e6; l_open_band(3); l_go(LV_CHECK, 0); loop_once(); loop_once();
+    dt_target_freq = frequency0;
+    { char b[32], sb[48]; l_advice(b, sizeof b, sb, sizeof sb, dt_target_freq, true);
+      printf("   %s / %s\n", b, sb);
+      expect("the dip below the sweep, TARGET at its start: SHORTEN, below", !strncmp(b, "SHORTEN", 7) && strstr(sb, "below") != NULL); }
+    // A dip near the top of the sweep, but in it, below a TARGET above it: too long
+    res[0].fr = 7.444e6; l_open_band(3); l_go(LV_CHECK, 0); loop_once(); loop_once();
+    { char b[32], sb[48]; l_advice(b, sizeof b, sb, sizeof sb, 7450000, true);
+      printf("   dip %.4f, %s / %s\n", L.res.f_dip / 1e6, b, sb);
+      expect("a dip near the top end, TARGET above it: not LENGTHEN, and not \"above the sweep\"", !(L.res.flags & 3) && strncmp(b, "LENGTHEN", 8) && !strstr(sb, "above")); }
+    // A 40m end-fed on 10m: the same number of half waves for any TARGET in the band
+    L_CFG_FLAGS &= ~0x88; L_CFG_BAND |= 0x40;                                           // EFHW 40m
+    res[0].fr = 29.3e6; l_open_band(9); l_go(LV_CHECK, 0); loop_once(); loop_once();
+    { char b[32], sb[48]; l_advice(b, sizeof b, sb, sizeof sb, 29600000, true);
+      printf("   %s / %s\n", b, sb);
+      expect("40m EFHW, 10m, TARGET 29.6 MHz (FM): a length, 4 half waves", !strchr(b, '%') && strstr(sb, "4 half waves") != NULL); }
+    L_CFG_FLAGS = fl; L_CFG_BAND = bd; res[0] = kr; n_res = kn; l_open_band(keep); l_go(LV_MENU, 0);
+  }
+  { char m[128]; snprintf(m, sizeof m, "every character drawn is in its font (missing: \"%s\")", l_missing_ch);
+    expect(m, l_missing == 0); }
   fails += golden_finish(argc, argv);
   printf("\n%s: %d failure(s)\n", fails ? "FAILED" : "ALL PASSED", fails);
   return fails != 0;

@@ -69,6 +69,29 @@ The chip has no room for both. SD card support on Lite means the `sd_list`, `sd_
 |---|---|---|---|---|---|---|
 | ![Menu](doc/dt-lite/menu.png) | ![Antenna Check](doc/dt-lite/antenna-check.png) | ![Tune Mode](doc/dt-lite/tune.png) | ![SWR Chart](doc/dt-lite/swr-chart.png) | ![Cable Check](doc/dt-lite/cable-check.png) | ![Coax Test](doc/dt-lite/coax-test.png) | ![Calibrate](doc/dt-lite/calibrate.png) |
 
+This branch adds:
+
+| Trim as a length | Chart zoom | 11m | Stub Tuner | Choke Test |
+|---|---|---|---|---|
+| ![Trim as a length](doc/dt-lite/trim-length.png) | ![SWR Chart zoomed out](doc/dt-lite/chart-zoom.png) | ![11m in the band list](doc/dt-lite/bands-11m.png) | ![Stub Tuner](doc/dt-lite/stub-tuner.png) | ![Choke Test](doc/dt-lite/choke-test.png) |
+
+The screen pictures here and in the manual are drawn by the Lite simulator from the
+firmware's own screen code: `doc/lite-manual/build.sh` redraws them and rebuilds the
+manual's PDF from `doc/lite-manual/manual.html`.
+
+**Trim as a length** (this branch only): pick your antenna under Settings → Antenna
+type (dipole, 1/4 vertical, or an end-fed half wave cut for 80m, 40m or 20m) and
+Antenna Check says how much to cut or add, such as **SHORTEN 5.6 in** for each leg of a
+dipole, in place of a percentage. An end-fed gets a length on the bands where its wire
+is a whole number of half waves. From ruchirguitar's fork.
+
+**SWR Chart zoom** (this branch only): the yellow key steps the sweep through x1, x3 and
+x9, around the band, to find a dip far outside it. The SWR curves also show green,
+yellow and red zones, with the band's edges marked under them. From ruchirguitar's fork.
+
+**11m** (this branch only): 26.965 to 27.405 MHz, listed between 12m and 10m, and in
+HF Overview and Choke Test. It uses the HF ALL calibration.
+
 **Stub Tuner** (this branch only): cut a coax stub to a 1/4 or 1/2 wave. Type the
 target frequency, pick the coax, and connect the stub straight to PORT 1 with its
 far end open or shorted. It shows the resonance live and how much to cut, 80% of
@@ -106,7 +129,7 @@ velocity factor. Handy for odd or home-made transmission lines.
 - **Update mode**: Menu → Settings → Firmware (press twice), or hold the jog
   button in while switching on.
 - **Calibrations** already saved on your H aren't erased. DipStick Lite uses
-  calibration slots 0 (HF ALL, 1.5 to 31 MHz), 1 (VHF/UHF) and 2 (LoRa/33cm);
+  calibration slots 0 (HF ALL, 1.5 to 31 MHz), 1 (VHF/UHF), 2 (LoRa/33cm) and 3 (ADS-B);
   calibrate each range you use before trusting a reading.
 - **Screen** and **Jog** under Settings turn the picture the other way up or
   reverse the jog, if your H is built differently.
